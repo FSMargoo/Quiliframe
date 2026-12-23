@@ -1,0 +1,9 @@
+.DS_Store
+.cache/
+.build/
+.build-validation/
+.swiftpm/
+engine/.cargo-home/
+engine/.tmp/
+engine/target/
+dist/

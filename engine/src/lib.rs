@@ -132,6 +132,7 @@ impl EngineResult {
 
 impl Engine {
     fn new() -> Self {
+        world::prepare_resources();
         Self {
             completion_world: CompileWorld::new(),
             world: CompileWorld::new(),

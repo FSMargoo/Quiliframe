@@ -69,6 +69,18 @@ struct CompilerSupportTests {
         #expect(SourceCoordinates.scalarColumn(fromUTF8: -1, line: 2, in: text) == 1)
     }
 
+    @Test func blankLinePreviewAnchorsKeepPrecedingUnicodeTextInView() {
+        let text = "\n中文🙂\r\n \t\u{2028}"
+        let start = SourceCoordinates.previewAnchor(line: 1, column: 1, in: text)
+        let unicode = SourceCoordinates.previewAnchor(line: 2, column: 3, in: text)
+        let separator = SourceCoordinates.previewAnchor(line: 3, column: 2, in: text)
+        let end = SourceCoordinates.previewAnchor(line: 4, column: 1, in: text)
+        #expect(start.line == 1 && start.column == 1)
+        #expect(unicode.line == 2 && unicode.column == 7)
+        #expect(separator.line == 2 && separator.column == 11)
+        #expect(end.line == 2 && end.column == 11)
+    }
+
     @Test func draftRequestExplicitlyEncodesNullRoot() throws {
         let request = CompileRequest(root: nil, entry: "test.typ", overlays: ["test.typ": "= Hello"])
         let json = try JSONEncoder().encode(request)

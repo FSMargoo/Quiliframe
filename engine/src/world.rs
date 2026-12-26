@@ -20,17 +20,55 @@ use typst_kit::fonts::{FontSlot, Fonts};
 use crate::packages::Packages;
 
 static LIBRARY: LazyLock<LazyHash<Library>> = LazyLock::new(|| LazyHash::new(Library::default()));
+
+const CMU_SERIF_FAMILY: &str = "CMU Serif";
+// Computer Modern Unicode 0.7.0; see engine/assets/cmu-serif/README.md.
+const CMU_SERIF: [&[u8]; 4] = [
+    include_bytes!("../assets/cmu-serif/cmunrm.otf"),
+    include_bytes!("../assets/cmu-serif/cmunbx.otf"),
+    include_bytes!("../assets/cmu-serif/cmunti.otf"),
+    include_bytes!("../assets/cmu-serif/cmunbi.otf"),
+];
+
 static FONTS: LazyLock<SharedFonts> = LazyLock::new(|| {
-    let Fonts { book, fonts } = Fonts::searcher().search();
+    let discovered = Fonts::searcher().search();
+    let mut book = FontBook::new();
+    let mut fonts = Vec::with_capacity(discovered.fonts.len() + CMU_SERIF.len());
+    for (index, slot) in discovered.fonts.into_iter().enumerate() {
+        let info = discovered.book.info(index).expect("font slot has metadata");
+        // An installed copy could otherwise win variant selection (e.g. if it
+        // labels its Roman face weight 400 instead of the bundled face's 500).
+        if !info.family.eq_ignore_ascii_case(CMU_SERIF_FAMILY) {
+            book.push(info.clone());
+            fonts.push(SharedFont::Discovered(slot));
+        }
+    }
+    for data in CMU_SERIF {
+        let font = Font::new(Bytes::new(data), 0).expect("bundled CMU Serif face is valid");
+        book.push(font.info().clone());
+        fonts.push(SharedFont::Embedded(font));
+    }
     SharedFonts {
         book: LazyHash::new(book),
         fonts,
     }
 });
 
+/// Resolve the shared library and font index once on the engine's worker.
+/// Font data itself stays lazy until a face is requested by a document.
+pub(crate) fn prepare_resources() {
+    LazyLock::force(&LIBRARY);
+    LazyLock::force(&FONTS);
+}
+
 struct SharedFonts {
     book: LazyHash<FontBook>,
-    fonts: Vec<FontSlot>,
+    fonts: Vec<SharedFont>,
+}
+
+enum SharedFont {
+    Discovered(FontSlot),
+    Embedded(Font),
 }
 
 #[derive(Default)]
@@ -255,7 +293,10 @@ impl World for CompileWorld {
     }
 
     fn font(&self, index: usize) -> Option<Font> {
-        FONTS.fonts.get(index)?.get()
+        match FONTS.fonts.get(index)? {
+            SharedFont::Discovered(slot) => slot.get(),
+            SharedFont::Embedded(font) => Some(font.clone()),
+        }
     }
     fn today(&self, offset: Option<i64>) -> Option<Datetime> {
         today(self.date, offset)
@@ -423,7 +464,9 @@ fn today(date: DateTime<Utc>, offset: Option<i64>) -> Option<Datetime> {
 mod tests {
     use std::fs;
 
-    use typst::layout::PagedDocument;
+    use typst::diag::{SourceResult, Warned};
+    use typst::layout::{Frame, FrameItem, PagedDocument};
+    use typst::text::TextItem;
 
     use super::*;
 
@@ -441,7 +484,11 @@ mod tests {
         root
     }
 
-    fn compile(world: &mut CompileWorld, text: &str, network: bool) -> Vec<String> {
+    fn render(
+        world: &mut CompileWorld,
+        text: &str,
+        network: bool,
+    ) -> Warned<SourceResult<PagedDocument>> {
         let entry = Path::new("main.typ");
         world
             .begin(
@@ -451,13 +498,111 @@ mod tests {
                 network,
             )
             .unwrap();
-        match typst::compile::<PagedDocument>(world).output {
+        typst::compile(world)
+    }
+
+    fn compile(world: &mut CompileWorld, text: &str, network: bool) -> Vec<String> {
+        match render(world, text, network).output {
             Err(errors) => errors.iter().map(|d| d.message.to_string()).collect(),
             Ok(document) => {
                 assert_eq!(document.pages.len(), 1);
                 Vec::new()
             }
         }
+    }
+
+    fn collect_text<'a>(frame: &'a Frame, runs: &mut Vec<&'a TextItem>) {
+        for (_, item) in frame.items() {
+            match item {
+                FrameItem::Group(group) => collect_text(&group.frame, runs),
+                FrameItem::Text(text) => runs.push(text),
+                _ => (),
+            }
+        }
+    }
+
+    // OpenType name ID 6 is the PostScript name carried into PDF fonts.
+    fn postscript_name(text: &TextItem) -> String {
+        text.font.find_name(6).unwrap()
+    }
+
+    #[test]
+    fn renders_with_all_four_bundled_cmu_serif_faces() {
+        let mut world = CompileWorld::new();
+        assert_eq!(world.book().select_family("cmu serif").count(), 4);
+        let result = render(
+            &mut world,
+            concat!(
+                "#set text(font: \"CMU Serif\")\n",
+                "Roman #strong[Heavy] #emph[Sloped] #strong[#emph[Both]]",
+            ),
+            false,
+        );
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let document = result.output.unwrap();
+        let mut runs = Vec::new();
+        collect_text(&document.pages[0].frame, &mut runs);
+        for ((label, name), bytes) in [
+            ("Roman", "CMUSerif-Roman"),
+            ("Heavy", "CMUSerif-Bold"),
+            ("Sloped", "CMUSerif-Italic"),
+            ("Both", "CMUSerif-BoldItalic"),
+        ]
+        .into_iter()
+        .zip(CMU_SERIF)
+        {
+            let run = runs.iter().find(|run| run.text.contains(label)).unwrap();
+            assert_eq!(postscript_name(run), name);
+            assert!(
+                run.font.data().as_slice() == bytes,
+                "{name} was not bundled"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mixed_template_uses_songti_for_chinese_and_its_punctuation() {
+        let mut world = CompileWorld::new();
+        if !world.book().contains_family("songti sc")
+            && !Path::new("/System/Library/Fonts/Supplemental/Songti.ttc").is_file()
+        {
+            eprintln!("Songti SC is not installed; skipping the platform font check");
+            return;
+        }
+        let result = render(
+            &mut world,
+            concat!(
+                "#set text(lang: \"zh\", region: \"cn\", font: (\n",
+                "  (name: \"CMU Serif\", covers: \"latin-in-cjk\"), \"Songti SC\"))\n",
+                "English 中文，“宋体”——‘字号’·排版。 #strong[加粗 Heavy]",
+            ),
+            false,
+        );
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let document = result.output.unwrap();
+        let mut runs = Vec::new();
+        collect_text(&document.pages[0].frame, &mut runs);
+        for (probe, name) in [
+            ("English", "CMUSerif-Roman"),
+            ("Heavy", "CMUSerif-Bold"),
+            ("加粗", "STSongti-SC-Bold"),
+        ] {
+            assert!(
+                runs.iter()
+                    .any(|run| { run.text.contains(probe) && postscript_name(run) == name }),
+                "{probe:?} did not use {name}"
+            );
+        }
+        for ch in "中文，。‘’“”—·".chars() {
+            assert!(
+                runs.iter().any(|run| {
+                    run.text.contains(ch) && postscript_name(run) == "STSongti-SC-Regular"
+                }),
+                "{ch:?} did not use STSongti-SC-Regular"
+            );
+        }
+        assert!(runs.iter().flat_map(|text| &text.glyphs).all(|g| g.id != 0));
     }
 
     #[test]

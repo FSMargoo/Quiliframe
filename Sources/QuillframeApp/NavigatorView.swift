@@ -16,9 +16,10 @@ private enum NavigatorMetrics {
 }
 
 struct NavigatorView: View {
-    @ObservedObject var model: WorkspaceModel
+    @Bindable var model: WorkspaceModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StudioState private var tree: [FileNode] = []
+    @StudioState private var fileRows: [FileRow] = []
     @StudioState private var collapsedFolders: Set<String> = []
     @StudioState private var collapsedHeadings: Set<Int> = []
     @StudioState private var contentsCollapsed = false
@@ -43,10 +44,14 @@ struct NavigatorView: View {
             .animation(StudioMotion.selection(reduced: reduceMotion), value: model.navigator)
             footer
         }
-        .onChange(of: model.files, initial: true) { _, _ in updateTree() }
-        .onChange(of: model.fileFilter) { _, _ in updateTree() }
+        .task(id: FileList(session: model.sessionID, paths: model.files, filter: model.fileFilter)) {
+            await updateTree()
+        }
+        .onChange(of: collapsedFolders) { _, _ in updateRows() }
         .onChange(of: model.activeDocumentID) { _, _ in collapsedHeadings.removeAll() }
         .onChange(of: model.sessionID) { _, _ in
+            tree = []
+            fileRows = []
             collapsedFolders.removeAll()
             collapsedHeadings.removeAll()
             contentsCollapsed = false
@@ -140,6 +145,7 @@ struct NavigatorView: View {
         let filtering = !query.isEmpty
         let expanded = !contentsCollapsed || filtering
         let rows = visibleOutline(matching: query)
+        let activeLine = model.activeOutlineLine
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 1) {
                 Button { contentsCollapsed.toggle() } label: {
@@ -161,7 +167,7 @@ struct NavigatorView: View {
                     if !filtering {
                         outlineBoundary("Begin Document", symbol: "hourglass", jump: EditorJump(line: 1))
                     }
-                    ForEach(rows) { row in headingRow(row, filtering: filtering) }
+                    ForEach(rows) { row in headingRow(row, filtering: filtering, selected: activeLine == row.item.line) }
                     if filtering && rows.isEmpty {
                         Text("No matching headings").font(.system(size: NavigatorMetrics.detail)).foregroundStyle(StudioColor.muted)
                             .padding(.leading, 24).frame(height: NavigatorMetrics.row)
@@ -193,9 +199,8 @@ struct NavigatorView: View {
         .help("Jump to \(title.lowercased())")
     }
 
-    private func headingRow(_ row: NavigatorOutlineRow, filtering: Bool) -> some View {
+    private func headingRow(_ row: NavigatorOutlineRow, filtering: Bool, selected: Bool) -> some View {
         let item = row.item
-        let selected = model.activeOutlineLine == item.line
         let collapsed = collapsedHeadings.contains(item.id) && !filtering
         return HStack(spacing: 0) {
             if row.hasChildren && !filtering {
@@ -284,7 +289,7 @@ struct NavigatorView: View {
                     folderButton(model.projectName, id: "", depth: 0)
                         .help(model.root?.path ?? "Local draft — save to create a project on disk")
                     if !collapsedFolders.contains("") || !model.fileFilter.isEmpty {
-                        ForEach(flattened(tree, depth: 1)) { row in
+                        ForEach(fileRows) { row in
                             if let path = row.node.path {
                                 fileButton(path, title: path.name).padding(.leading, CGFloat(min(7, row.depth)) * NavigatorMetrics.indent + 15)
                             } else {
@@ -304,7 +309,7 @@ struct NavigatorView: View {
     }
 
     private func fileButton(_ path: ProjectPath, title: String) -> some View {
-        let selected = model.activeDocument?.path == path
+        let selected = model.activeTabPath == path
         return Button { model.navigate(to: path) } label: {
             HStack(spacing: 4) {
                 rowIcon(fileIcon(path))
@@ -588,15 +593,34 @@ struct NavigatorView: View {
         issueFilter.isEmpty || text.localizedStandardContains(issueFilter)
     }
 
-    private func updateTree() {
-        tree = FileNode.tree(model.files.filter { matchesFileFilter($0) })
+    private struct FileList: Equatable {
+        let session: UUID
+        let paths: [ProjectPath]
+        let filter: String
     }
 
-    private func flattened(_ nodes: [FileNode], depth: Int) -> [FileRow] {
-        nodes.flatMap { node in
-            let children = collapsedFolders.contains(node.id) && model.fileFilter.isEmpty ? [] : flattened(node.children, depth: depth + 1)
-            return [FileRow(node: node, depth: depth)] + children
+    private func updateTree() async {
+        let paths = model.files, filter = model.fileFilter
+        let worker = Task.detached(priority: .userInitiated) {
+            FileNode.tree(filter.isEmpty ? paths : paths.filter { $0.relativePath.localizedStandardContains(filter) })
         }
+        let nodes = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+        guard !Task.isCancelled else { return }
+        tree = nodes
+        updateRows()
+    }
+
+    private func updateRows() {
+        let collapsed = model.fileFilter.isEmpty ? collapsedFolders : []
+        var rows: [FileRow] = []
+        func append(_ nodes: [FileNode], depth: Int) {
+            for node in nodes {
+                rows.append(FileRow(node: node, depth: depth))
+                if !node.children.isEmpty && !collapsed.contains(node.id) { append(node.children, depth: depth + 1) }
+            }
+        }
+        append(tree, depth: 1)
+        fileRows = rows
     }
 }
 
@@ -613,38 +637,46 @@ private struct FileRow: Identifiable {
     var id: String { node.id }
 }
 
-private struct FileNode {
+private struct FileNode: Sendable {
     let id: String
     let name: String
-    var path: ProjectPath?
-    var children: [FileNode] = []
+    let path: ProjectPath?
+    let children: [FileNode]
+
+    // Index siblings while constructing the tree. A wide project folder
+    // shouldn't perform a linear search for every inserted file.
+    private final class Branch {
+        var path: ProjectPath?
+        var children: [String: Branch] = [:]
+
+        func ordered(prefix: String) -> [FileNode] {
+            children.map { name, child in
+                let id = prefix + name
+                return FileNode(id: id, name: name, path: child.path, children: child.ordered(prefix: id + "/"))
+            }.sorted { a, b in
+                if (a.path == nil) != (b.path == nil) { return a.path == nil }
+                let order = a.name.localizedStandardCompare(b.name)
+                return order == .orderedSame ? a.id < b.id : order == .orderedAscending
+            }
+        }
+    }
 
     static func tree(_ paths: [ProjectPath]) -> [FileNode] {
-        var root = FileNode(id: "", name: "")
-        for path in paths { root.insert(ArraySlice(path.relativePath.split(separator: "/")), path: path) }
-        return root.ordered().children
-    }
-
-    private mutating func insert(_ components: ArraySlice<Substring>, path: ProjectPath) {
-        guard let first = components.first else { self.path = path; return }
-        let name = String(first)
-        let next = id.isEmpty ? name : "\(id)/\(name)"
-        if let index = children.firstIndex(where: { $0.id == next }) {
-            children[index].insert(components.dropFirst(), path: path)
-        } else {
-            var child = FileNode(id: next, name: name)
-            child.insert(components.dropFirst(), path: path)
-            children.append(child)
+        let root = Branch()
+        for path in paths {
+            guard !Task.isCancelled else { return [] }
+            var node = root
+            for part in path.relativePath.split(separator: "/") {
+                let name = String(part)
+                if let child = node.children[name] { node = child }
+                else {
+                    let child = Branch()
+                    node.children[name] = child
+                    node = child
+                }
+            }
+            node.path = path
         }
-    }
-
-    private func ordered() -> FileNode {
-        var copy = self
-        copy.children = children.map { $0.ordered() }.sorted { a, b in
-            if (a.path == nil) != (b.path == nil) { return a.path == nil }
-            let order = a.name.localizedStandardCompare(b.name)
-            return order == .orderedSame ? a.id < b.id : order == .orderedAscending
-        }
-        return copy
+        return root.ordered(prefix: "")
     }
 }

@@ -1,22 +1,144 @@
 import Foundation
+import QuillframeWorkspace
 
 struct DocumentTemplate: Identifiable, Sendable {
+    enum Content: Sendable {
+        case text(filename: String, source: String)
+        case cucSlides
+    }
+
     let id: String
     let name: String
     let detail: String
-    let symbol: String
-    let filename: String
-    let source: String
+    let content: Content
+
+    private init(id: String, name: String, detail: String, content: Content) {
+        self.id = id
+        self.name = name
+        self.detail = detail
+        self.content = content
+    }
+
+    private init(id: String, name: String, detail: String, filename: String, source: String) {
+        self.init(id: id, name: name, detail: detail, content: .text(filename: filename, source: source))
+    }
+
+    private static let chineseTypesetting = """
+        #set page(paper: "a4", margin: (x: 26mm, y: 24mm), numbering: "1")
+        #set text(
+          lang: "zh", region: "cn", size: 11pt,
+          font: ((name: "CMU Serif", covers: "latin-in-cjk"), "Songti SC"),
+        )
+        """
+
+    static let defaultForNewDocument = DocumentTemplate(
+        id: "chinese", name: "中文文档（默认）", detail: "中文宋体 · English in CMU Serif", filename: "untitled.typ",
+        source: """
+        // 中文文档模板：中文使用宋体，英文使用 CMU Serif。
+        #set document(title: "中文文档标题")
+        \(chineseTypesetting)
+        #set par(justify: true, first-line-indent: 2em, leading: 0.8em)
+        #set heading(numbering: "1.")
+
+        #align(center)[
+          #text(size: 24pt, weight: "bold")[中文文档标题]
+          #v(6pt)
+          作者姓名 · #datetime.today().display("[year] 年 [month] 月 [day] 日")
+        ]
+
+        = 引言
+        在这里介绍写作背景，说明本文想回答的问题。
+
+        = 正文
+        在这里展开主要内容。可以混排中文与英文，例如 “English text in CMU Serif”。
+
+        = 总结
+        在这里归纳要点，并写下你的结论。
+        """ + "\n"
+    )
+
+    static let notesOrganizer = DocumentTemplate(
+        id: "notes-organizer", name: "笔记整理", detail: "自动生成目录与页码 · 适合课程、阅读和试验记录", filename: "notes-organizer.typ",
+        source: """
+        // 到下面的「开始写笔记」处写正文。每条笔记以 = 标题 开头，目录和编号由 Typst 生成。
+        #let notebook-title = "笔记整理"
+        #let ink = rgb("#203537")
+        #let pine = rgb("#28685D")
+        #let muted = rgb("#546967")
+        #let mist = rgb("#EFF5F2")
+        #let rule = rgb("#D1DFD7")
+        #let entries = heading.where(level: 1, outlined: true)
+        #set document(title: notebook-title)
+        #set page(
+          paper: "a4", margin: (x: 24mm, y: 21mm), numbering: "1",
+          footer: context [
+            #line(length: 100%, stroke: 0.55pt + rule)
+            #text(size: 8.5pt, fill: muted)[#notebook-title #h(1fr) #counter(page).display()]
+          ],
+        )
+        #set text(
+          lang: "zh", region: "cn", size: 11pt, fill: ink,
+          font: ((name: "CMU Serif", covers: "latin-in-cjk"), "Songti SC"),
+        )
+        #set par(leading: 0.68em)
+        #set heading(numbering: "1.1")
+        #set terms(hanging-indent: 0pt, separator: [: #h(0.35em)], spacing: 6pt)
+        #show heading.where(level: 1): set text(size: 17pt, fill: ink, weight: "bold")
+        #show heading.where(level: 1): set block(above: 18pt, below: 9pt)
+        #show heading.where(level: 2): set text(size: 12pt, fill: pine, weight: "bold")
+        #show outline.entry: set text(size: 10pt, fill: pine)
+
+        #let summary(body) = block(
+          width: 100%, fill: mist, stroke: (left: 2pt + pine), inset: (x: 11pt, y: 8pt),
+        )[#text(fill: pine, weight: "bold")[小结] #h(0.55em) #body]
+
+        #block(width: 100%, fill: ink, inset: (x: 17pt, y: 14pt), radius: 6pt)[
+          #text(size: 9pt, tracking: 0.13em, fill: rgb("#B8DBD0"))[NOTEBOOK]
+          #v(4pt)
+          #text(size: 28pt, weight: "bold", fill: white)[#notebook-title]
+          #v(5pt)
+          #text(size: 10pt, fill: rgb("#D9E8E1"))[阅读 · 课程 · 实践 #h(1fr) #context [#query(entries).len() 条笔记]]
+        ]
+        #context if query(entries).len() > 0 [
+          #block(width: 100%, fill: mist, inset: (x: 13pt, y: 9pt), radius: 5pt)[
+            #text(size: 10pt, weight: "bold", fill: pine)[目录]
+            #outline(title: none, target: entries)
+          ]
+        ]
+
+        // ── 开始写笔记 ──
+        // 用 = 写笔记标题；可用 == 分节。小结和 / 标签: 内容 都是可选的。
+        = 阅读：把摘录写成自己的话
+        #summary[先合上原文复述，再核对摘录。能解释清楚的内容，才算真的理解了。]
+
+        / 来源: 学习方法阅读摘记。
+        / 关键点: 除了原句和出处，也记下它回答的问题，并补一个自己的例子。
+        / 下一步: 明天不看原文，试着复述一个概念。
+
+        = 试验：让旧笔记更容易查找
+        #summary[试着给每条笔记一个能直接回答「我在找什么？」的标题。]
+
+        / 想法与尝试: 先给三条旧笔记换上具体标题，保留原来的内容做对照。
+        / 结果与证据: 记下查找同一条信息时用的关键词和耗时。
+        / 原因与教训: 分开记录已验证的原因，以及下次还要排除的猜测。
+        / 下一步: 用这次的结果决定哪种写法值得保留。
+        """ + "\n"
+    )
+
+    static let cucSlides = DocumentTemplate(
+        id: "cuc-slides", name: "中国传媒大学幻灯片",
+        detail: "从 GitHub 下载原版主题和素材", content: .cucSlides
+    )
 
     static let blank = DocumentTemplate(
-        id: "blank", name: "Blank document", detail: "Start with a clean page", symbol: "doc", filename: "untitled.typ", source: ""
+        id: "blank", name: "Blank document", detail: "Start with a clean page", filename: "untitled.typ", source: ""
     )
 
     static let article = DocumentTemplate(
-        id: "article", name: "Basic Article", detail: "An essay or short paper", symbol: "text.page", filename: "article.typ",
+        id: "article", name: "Basic Article", detail: "An essay or short paper", filename: "article.typ",
         source: """
         #set page(paper: "a4", margin: 26mm, numbering: "1")
-        #set text(font: "Libertinus Serif", size: 11pt)
+        #set text(font: "CMU Serif", size: 11pt)
         #set par(justify: true, leading: 0.72em)
         #set heading(numbering: "1.")
 
@@ -39,10 +161,10 @@ struct DocumentTemplate: Identifiable, Sendable {
     )
 
     static let notes = DocumentTemplate(
-        id: "notes", name: "Math notes", detail: "Definitions, proofs, and equations", symbol: "function", filename: "math-notes.typ",
+        id: "notes", name: "Math notes", detail: "Definitions, proofs, and equations", filename: "math-notes.typ",
         source: """
         #set page(paper: "a4", margin: 25mm, numbering: "1")
-        #set text(font: "Libertinus Serif", size: 12pt)
+        #set text(font: "CMU Serif", size: 12pt)
         #set heading(numbering: "1.")
         #let accent = rgb("#167d6a")
         #let definition(body) = block(
@@ -65,7 +187,7 @@ struct DocumentTemplate: Identifiable, Sendable {
     )
 
     static let studio = DocumentTemplate(
-        id: "studio", name: "Advanced Mathematics", detail: "A sample mathematics notebook", symbol: "function", filename: "advanced_math.typ",
+        id: "studio", name: "Advanced Mathematics", detail: "A sample mathematics notebook", filename: "advanced_math.typ",
         source: """
         // Advanced Mathematics · a typeset notebook
         #import math: cases, frac, lim
@@ -171,5 +293,21 @@ struct DocumentTemplate: Identifiable, Sendable {
         """ + "\n"
     )
 
-    static let all: [DocumentTemplate] = [.blank, .article, .notes, .studio]
+    static let welcomeTemplates: [DocumentTemplate] = [defaultForNewDocument, notesOrganizer, cucSlides, .blank, .article, .notes]
+    static let all = welcomeTemplates + [.studio]
+
+    static func customTemplates(_ saved: [SavedTemplate]) -> [DocumentTemplate] {
+        var names = Set(welcomeTemplates.map(\.name))
+        return saved.map { template in
+            var name = template.filename
+            var index = 2
+            while !names.insert(name).inserted {
+                name = "\(template.filename) (\(index))"
+                index += 1
+            }
+            // Suggest a fresh name instead of the imported source's filename.
+            return DocumentTemplate(id: template.id.uuidString, name: name, detail: "Personal template",
+                                    filename: "untitled.typ", source: template.source)
+        }
+    }
 }

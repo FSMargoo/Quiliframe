@@ -154,7 +154,7 @@ struct NativeEditorTests {
     @MainActor
     func testTypedDelimiterWrapsUnicodeSelectionAndUndoesAtomically() throws {
         for (opening, closing, key, modifiers): (String, String, UInt16, NSEvent.ModifierFlags) in [
-            ("$", "$", 21, .shift), ("(", ")", 25, .shift), ("[", "]", 33, []), ("\"", "\"", 39, .shift)
+            ("*", "*", 28, .shift), ("$", "$", 21, .shift), ("(", ")", 25, .shift), ("[", "]", 33, []), ("\"", "\"", 39, .shift)
         ] {
             let selected = "🙂e\u{301}\n文"
             let before = "前" + selected + "尾"
@@ -173,6 +173,42 @@ struct NativeEditorTests {
             undo.redo()
             #expect(surface.textView.string.utf8.elementsEqual(after.utf8))
         }
+    }
+
+    @Test @MainActor
+    func boldWrapsWholeLineWithoutIndentationOrNewline() throws {
+        for star in ["*", "＊"] {
+            let line = "  重点🙂  \r\n"
+            let (window, surface) = pairingEditor(line + "下一行")
+            let text = surface.textView
+            let range = NSRange(location: 0, length: line.utf16.count)
+            text.setSelectedRange(range)
+            let undo = try #require(text.undoManager)
+            type(star, key: 28, modifiers: .shift, in: window)
+            #expect(text.string == "  *重点🙂*  \r\n下一行")
+            #expect(text.selectedRange() == NSRange(location: 3, length: 4))
+            undo.undo()
+            #expect(text.string == line + "下一行" && text.selectedRange() == range && !undo.canUndo)
+            undo.redo()
+            #expect(text.string == "  *重点🙂*  \r\n下一行")
+        }
+    }
+
+    @Test @MainActor
+    func starStaysLiteralWithoutSelectionAndInNonMarkupContexts() {
+        let (window, surface) = pairingEditor("正文")
+        type("*", key: 28, modifiers: .shift, in: window)
+        #expect(surface.textView.string == "正文*")
+        for prefix in ["$x ", "#let n = ", "// ", "`", "#text(\"", "\\"] {
+            let (w, editor) = pairingEditor(prefix + "x")
+            editor.textView.setSelectedRange(NSRange(location: prefix.utf16.count, length: 1))
+            type("*", key: 28, modifiers: .shift, in: w)
+            #expect(editor.textView.string == prefix + "*")
+        }
+        let (w, editor) = pairingEditor("#block[笔记]")
+        editor.textView.setSelectedRange(NSRange(location: 7, length: 2))
+        type("*", key: 28, modifiers: .shift, in: w)
+        #expect(editor.textView.string == "#block[*笔记*]")
     }
 
     @Test
@@ -400,6 +436,188 @@ struct NativeEditorTests {
         #expect(window.firstResponder === alternate)
     }
 
+    @Test @MainActor
+    func yenKeyUsesDollarPairingSelectionDisplayMathAndUndo() throws {
+        for key in ["￥", "¥", "$", "＄"] {
+            let prefix = "结论是🙂"
+            let (window, surface) = pairingEditor(prefix)
+            let text = surface.textView
+            let undo = try #require(text.undoManager)
+            type(key, key: 21, modifiers: .shift, in: window)
+            #expect(text.string == prefix + "$$")
+            #expect(text.selectedRange().location == prefix.utf16.count + 1)
+            undo.undo()
+            #expect(text.string == prefix && !undo.canUndo)
+            undo.redo()
+            #expect(text.string == prefix + "$$")
+            text.setSelectedRange(NSRange(location: prefix.utf16.count + 1, length: 0))
+            type(" ", key: 49, in: window)
+            type("x", key: 7, in: window)
+            let revision = surface.editRevision
+            type(key, key: 21, modifiers: .shift, in: window)
+            #expect(surface.editRevision == revision && text.string == prefix + "$ x $")
+            #expect(text.selectedRange().location == text.string.utf16.count)
+            type("$", key: 21, modifiers: [.shift, .option], in: window)
+            #expect(text.string == prefix + "$ x $¥")
+        }
+        let (window, surface) = pairingEditor("选中🙂")
+        let length = surface.textView.string.utf16.count
+        surface.textView.setSelectedRange(NSRange(location: 0, length: length))
+        type("￥", key: 21, modifiers: .shift, in: window)
+        #expect(surface.textView.string == "$选中🙂$")
+        #expect(surface.textView.selectedRange() == NSRange(location: 1, length: length))
+    }
+
+    @Test @MainActor
+    func currencyLayoutsAndLiteralContextsKeepTheirOriginalKeys() {
+        for prefix in ["// ", "/* nested /* x */\n", "```typ\n", "#text(\"", "$ \"", "\\", "\\\\\\"] {
+            let (window, surface) = pairingEditor(prefix)
+            type("¥", key: 21, modifiers: .shift, in: window)
+            #expect(surface.textView.string == prefix + "¥")
+        }
+        let (window, surface) = pairingEditor("")
+        type("¥", key: 16, modifiers: .option, in: window)
+        type("¥", key: 21, in: window)
+        type("4", key: 21, modifiers: .shift, in: window)
+        type("€", key: 21, modifiers: .shift, in: window)
+        surface.input.settings.smartDelimiters = false
+        type("￥", key: 21, modifiers: .shift, in: window)
+        #expect(surface.textView.string == "¥¥4€￥")
+    }
+
+    @Test @MainActor
+    func widePunctuationUsesNativeParenthesisPairsOnlyInMath() throws {
+        let prefix = "正文\n$\n"
+        let (window, surface) = pairingEditor(prefix)
+        let text = surface.textView
+        type("（", key: 25, modifiers: .shift, in: window)
+        #expect(text.string == prefix + "()" && text.selectedRange().location == prefix.utf16.count + 1)
+        type("\u{7f}", key: 51, in: window)
+        #expect(text.string == prefix)
+        type("（", key: 25, modifiers: .shift, in: window)
+        for character in "，：；＝＋。－＊／" { type(String(character), key: 43, in: window) }
+        let revision = surface.editRevision
+        type("）", key: 29, modifiers: .shift, in: window)
+        #expect(text.string == prefix + "(,:;=+.-*/)")
+        #expect(text.selectedRange().location == text.string.utf16.count && surface.editRevision == revision)
+        surface.input.settings.smartPunctuation = false
+        type("，", key: 43, in: window)
+        #expect(text.string.hasSuffix(")，"))
+        for literal in ["说明", "// $", "/* $\n", "```typ\n$", "\\$", "$\\", "$ // ", "$ \"", "$ `", "$#text[中文", "$#f(", "#let eq = \""] {
+            let (w, editor) = pairingEditor(literal)
+            type("，", key: 43, in: w)
+            #expect(editor.textView.string == literal + "，", "Literal at \(literal)")
+        }
+    }
+
+    @Test @MainActor
+    func compositionCommitsPasteAndProgrammaticInsertionsAreLiteral() throws {
+        let (window, surface) = pairingEditor("$")
+        let text = surface.textView
+        let undo = try #require(text.undoManager)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.setString("（", forType: .string)
+        undo.beginUndoGrouping()
+        #expect(text.readSelection(from: pasteboard, type: .string))
+        text.setMarkedText("拼", selectedRange: NSRange(location: 1, length: 0),
+                           replacementRange: NSRange(location: NSNotFound, length: 0))
+        #expect(text.hasMarkedText())
+        text.insertText("，", replacementRange: NSRange(location: NSNotFound, length: 0))
+        text.insertText("¥￥，", replacementRange: NSRange(location: NSNotFound, length: 0))
+        undo.endUndoGrouping()
+        #expect(window.firstResponder === text && text.string == "$（，¥￥，")
+    }
+
+    @Test @MainActor
+    func cursorIndicatorAndInputSessionTrackFinalSelectionFocusAndDocuments() async throws {
+        let keys = TestKeyboard()
+        let surface = makeSurface(keyboard: keys)
+        let (window, alternate) = attachForFocusTest(surface)
+        window.simulatesKeyWindow = true
+        let text = surface.textView
+        let badge = surface.input.indicator
+        surface.input.settings.indicator = .always
+        let doc = UUID()
+        show(doc, "正文", in: surface)
+        _ = window.makeFirstResponder(text)
+        text.setSelectedRange(NSRange(location: 2, length: 0))
+        await drainMainQueue()
+        #expect(!badge.isHidden && badge.title == "中" && badge.hitTest(.zero) == nil)
+        type("￥", key: 21, modifiers: .shift, in: window)
+        await drainMainQueue()
+        #expect(keys.requests.isEmpty && badge.title == "ƒ 中")
+        surface.input.settings.switchSources = true
+        await drainMainQueue()
+        #expect(keys.requests == [TestKeyboard.abc] && badge.title == "ƒ A")
+        type("x", key: 7, in: window)
+        await drainMainQueue()
+        #expect(!badge.isHidden && surface.bounds.contains(badge.frame))
+        #expect(surface.completions.panel.isHidden || !surface.completions.panel.frame.intersects(badge.frame))
+        type("$", key: 21, modifiers: .shift, in: window)
+        await drainMainQueue()
+        #expect(keys.requests == [TestKeyboard.abc, TestKeyboard.pinyin] && badge.title == "中")
+        text.setSelectedRange(NSRange(location: 3, length: 1))
+        await drainMainQueue()
+        #expect(badge.isHidden && keys.requests.count == 2)
+        text.setSelectedRange(NSRange(location: 3, length: 0))
+        await drainMainQueue()
+        #expect(keys.requests.count == 3)
+        keys.selected = TestKeyboard.pinyin
+        NotificationCenter.default.post(name: NSTextInputContext.keyboardSelectionDidChangeNotification, object: nil)
+        await drainMainQueue()
+        #expect(badge.title == "ƒ 中" && keys.requests.count == 3)
+        text.setMarkedText("选", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        await drainMainQueue()
+        #expect(text.hasMarkedText() && badge.isHidden && keys.requests.count == 3)
+        text.unmarkText()
+        await drainMainQueue()
+        #expect(!badge.isHidden && keys.requests.count == 3)
+        show(UUID(), "#let n = 2", in: surface)
+        text.setSelectedRange(NSRange(location: 7, length: 0))
+        await drainMainQueue()
+        #expect(keys.requests.count == 4 && keys.selected == TestKeyboard.abc)
+        show(UUID(), "普通文本", in: surface)
+        await drainMainQueue()
+        #expect(keys.requests.count == 5 && keys.selected == TestKeyboard.pinyin)
+        _ = window.makeFirstResponder(alternate)
+        await drainMainQueue()
+        #expect(badge.isHidden && window.firstResponder === alternate)
+        surface.input.settings.indicator = .off
+        _ = window.makeFirstResponder(text)
+        await drainMainQueue()
+        #expect(badge.isHidden)
+    }
+
+    @Test @MainActor
+    func temporaryBadgeExpiresAndInactiveWindowNeverChangesInputSource() async throws {
+        let keyboard = TestKeyboard()
+        let surface = makeSurface(keyboard: keyboard)
+        let (window, _) = attachForFocusTest(surface)
+        window.simulatesKeyWindow = true
+        show(UUID(), "$x$", in: surface)
+        _ = window.makeFirstResponder(surface.textView)
+        await drainMainQueue()
+        let badge = surface.input.indicator
+        #expect(!badge.isHidden)
+        try await Task.sleep(for: .milliseconds(950))
+        #expect(badge.isHidden)
+        keyboard.selected = TestKeyboard.us
+        NotificationCenter.default.post(name: NSTextInputContext.keyboardSelectionDidChangeNotification, object: nil)
+        await drainMainQueue()
+        #expect(badge.title == "A" && !badge.isHidden)
+        keyboard.selected = TestKeyboard.pinyin
+        surface.input.settings.switchSources = true
+        surface.textView.setSelectedRange(NSRange(location: 1, length: 0))
+        await drainMainQueue()
+        #expect(keyboard.requests == [TestKeyboard.abc])
+        window.simulatesKeyWindow = false
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        surface.textView.setSelectedRange(NSRange(location: 3, length: 0))
+        await drainMainQueue()
+        #expect(badge.isHidden && keyboard.requests.count == 1)
+    }
+
     @MainActor
     private func attachForFocusTest(_ surface: EditorSurface) -> (FocusTestWindow, FocusTestView) {
         let window = FocusTestWindow(contentRect: surface.frame, styleMask: [.titled], backing: .buffered, defer: false)
@@ -442,9 +660,9 @@ struct NativeEditorTests {
     }
 
     @MainActor
-    private func makeSurface() -> EditorSurface {
+    private func makeSurface(keyboard: KeyboardSources? = nil) -> EditorSurface {
         _ = NSApplication.shared
-        let surface = EditorSurface()
+        let surface = EditorSurface(keyboard: keyboard)
         surface.frame = NSRect(x: 0, y: 0, width: 440, height: 300)
         return surface
     }

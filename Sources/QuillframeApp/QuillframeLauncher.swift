@@ -21,14 +21,25 @@ struct QuillframeLauncher {
         }
 
         let started = ProcessInfo.processInfo.systemUptime
+        if CommandLine.arguments.contains("--measure-workbench") {
+            _ = NSApplication.shared
+            Task { await WorkbenchVerification.measure(started: started) }
+            RunLoop.main.run()
+            return
+        }
         let app = NSApplication.shared
         // A separately identified QA bundle can launch a disposable project without
         // loading or recording the installed application's documents or preferences.
         let validation = Bundle.main.bundleIdentifier?.hasPrefix("app.quillframe.validation.") == true
         let fixture = validation ? Bundle.main.object(forInfoDictionaryKey: "QuillframeFixturePath") as? String : nil
+        let templateDirectory = validation
+            ? Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Personal Templates", isDirectory: true)
+            : TemplateCatalog.standardDirectory
         let delegate = StudioAppDelegate(started: started,
             preferences: validation ? StudioPreferences(defaults: nil) : nil,
-            initialWorkspace: fixture.map { URL(fileURLWithPath: $0, isDirectory: true) })
+            templateDirectory: templateDirectory,
+            initialWorkspace: fixture.map { URL(fileURLWithPath: $0, isDirectory: true) },
+            acceptsExternalDocuments: !validation)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         withExtendedLifetime(delegate) { app.run() }
@@ -50,30 +61,32 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var closing = false
     private var replyingToTermination = false
 
-    init(started: TimeInterval, preferences: StudioPreferences? = nil, initialWorkspace: URL? = nil) {
+    init(started: TimeInterval, preferences: StudioPreferences? = nil, templateDirectory: URL? = nil,
+         initialWorkspace: URL? = nil, acceptsExternalDocuments: Bool = true) {
         self.started = started
         self.pendingFile = initialWorkspace
-        self.acceptsExternalDocuments = initialWorkspace == nil
+        self.acceptsExternalDocuments = acceptsExternalDocuments
         let preferences = preferences ?? StudioPreferences()
         self.preferences = preferences
-        self.model = WorkspaceModel(preferences: preferences)
+        if !preferences.remembersSystemRecents, let templateDirectory {
+            // QA bundles and the offscreen workbench keep recovery data next to their disposable templates.
+            let recovery = templateDirectory.deletingLastPathComponent().appendingPathComponent("Recovery", isDirectory: true)
+            self.model = WorkspaceModel(preferences: preferences, templateDirectory: templateDirectory,
+                                        recoveryStore: DraftRecoveryStore(directory: recovery))
+        } else {
+            self.model = WorkspaceModel(preferences: preferences, templateDirectory: templateDirectory)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        installMenu()
-        switchWindow(welcome: true)
-        welcomeWindow?.displayIfNeeded()
-        let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-        logger.notice("Welcome window prepared in \(ms, privacy: .public) ms (Swift entry point to first AppKit display pass)")
-        if ProcessInfo.processInfo.environment["QUILLFRAME_REPORT_LAUNCH"] == "1" {
-            FileHandle.standardError.write(Data("Quillframe: first AppKit display pass \(ms) ms\n".utf8))
-        }
-        model.$presentsWelcome.dropFirst().removeDuplicates()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
+        prepareLaunch()
+        model.onWindowChange = { [weak self] in
+            // The session publishes its active tab after choosing the window.
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.switchWindow(welcome: self.model.presentsWelcome)
-            }.store(in: &observers)
+            }
+        }
         preferences.$settings.removeDuplicates()
             .scan((preferences.settings, preferences.settings)) { ($0.1, $1) }
             .dropFirst()
@@ -82,15 +95,43 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             .store(in: &observers)
         if let pendingFile {
             self.pendingFile = nil
-            model.openWorkspace(pendingFile)
+            openAtLaunch(pendingFile)
+        } else {
+            switchWindow(welcome: true)
+        }
+    }
+
+    // Finder already supplied the destination. Skip the start window, its
+    // template library and its recent-file probes on the normal fast path.
+    private func openAtLaunch(_ url: URL) {
+        model.openWorkspace(url) { [weak self] in self?.showStartIfNeeded() }
+        // Slow volumes should still get a window with an opening indicator.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.showStartIfNeeded()
+        }
+    }
+
+    private func showStartIfNeeded() {
+        if window == nil && model.presentsWelcome { switchWindow(welcome: true) }
+    }
+
+    private func reportFirstDisplay() {
+        window?.displayIfNeeded()
+        let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+        logger.notice("First window prepared in \(ms, privacy: .public) ms (Swift entry point to first AppKit display pass)")
+        if ProcessInfo.processInfo.environment["QUILLFRAME_REPORT_LAUNCH"] == "1" {
+            FileHandle.standardError.write(Data("Quillframe: first AppKit display pass \(ms) ms\n".utf8))
         }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard acceptsExternalDocuments, let url = urls.last else { return }
+        model.presentation.end()
         if let window {
             window.makeKeyAndOrderFront(nil)
             model.openWorkspace(url)
+        } else if model.onWindowChange != nil {
+            openAtLaunch(url)
         } else {
             pendingFile = url
         }
@@ -109,19 +150,30 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             if model.hasDocuments { model.presentsWelcome = false }
             return true
         }
-        guard model.hasUnsavedChanges else { model.closeProject(); return true }
+        model.presentation.end()
+        guard model.needsClosePermission else { finishEditorClose(sender); return true }
         model.withClosePermission { [weak self, weak sender] in
             guard let self else { return }
             closing = true
-            model.closeProject()
+            finishEditorClose(sender)
             sender?.close()
             closing = false
         }
         return false
     }
 
+    private func finishEditorClose(_ editor: NSWindow?) {
+        // Only after save/discard succeeds. Hide the outgoing window before
+        // publishing the empty workspace; the welcome window is ordered on
+        // the next run-loop turn and should never reveal that intermediate UI.
+        editor?.orderOut(nil)
+        model.closeProject()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model.hasUnsavedChanges, !replyingToTermination else { return .terminateNow }
+        if replyingToTermination { return .terminateLater }
+        model.presentation.end()
+        guard model.needsClosePermission else { return .terminateNow }
         replyingToTermination = true
         bringUpWindow()
         model.withClosePermission({ [weak self] in
@@ -151,8 +203,9 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         guard window !== next || !next.isVisible else { return }
         let animate = hidden?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        next.alphaValue = animate ? 0 : 1
+        next.alphaValue = animate ? 0.88 : 1
         hidden?.orderOut(nil)
+        let firstWindow = window == nil
         model.window = next
         if welcome {
             next.title = "Quillframe"
@@ -170,9 +223,10 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             if let next { self?.alignTrafficLights(in: next) }
         }
         if !welcome { model.focusEditor() }
+        if firstWindow { reportFirstDisplay() }
         if animate {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.11
+                context.duration = 0.075
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 next.animator().alphaValue = 1
             }
@@ -239,12 +293,16 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
         let backdrop = StudioBackdrop(frame: content.bounds, welcome: welcome)
         content.addSubview(backdrop)
-        let host: NSView
-        if welcome {
-            host = NSHostingView(rootView: StudioWelcomeRoot(model: model, preferences: preferences))
-        } else {
-            host = NSHostingView(rootView: StudioRootView(model: model, preferences: preferences))
+        // Window geometry is fixed by AppKit (min size + autoresizing), so
+        // don't ask both SwiftUI panes for three additional fitting layouts.
+        func hostView<Root: View>(_ root: Root) -> NSView {
+            let view = NSHostingView(rootView: root)
+            view.sizingOptions = []
+            return view
         }
+        let host = welcome
+            ? hostView(StudioWelcomeRoot(model: model, preferences: preferences))
+            : hostView(StudioRootView(model: model, preferences: preferences))
         host.frame = content.bounds
         host.autoresizingMask = [.width, .height]
         content.addSubview(host)
@@ -260,10 +318,15 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func performMenuAction(_ item: NSMenuItem) {
         guard let id = item.identifier?.rawValue, let action = MenuAction(rawValue: id) else { return }
+        if model.presentation.isPlaying {
+            if action == .closeTab || action == .play { model.presentation.end() }
+            return
+        }
         bringUpWindow()
         switch action {
+        case .play, .playHere: model.playSlides(fromCurrentPage: action == .playHere)
         case .startCenter: model.presentsWelcome = true; window?.makeFirstResponder(nil)
-        case .newDocument: model.openTemplate(.blank)
+        case .newDocument: model.openTemplate()
         case .open: model.openPanel()
         case .openProject: model.openPanel(projectOnly: true)
         case .sample: model.openTemplate(.studio)
@@ -298,7 +361,11 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard let id = item.identifier?.rawValue, let action = MenuAction(rawValue: id) else { return true }
+        if action == .play { item.title = model.presentation.isPlaying ? "End Slideshow" : "Play Slideshow" }
+        if model.presentation.isPlaying { return action == .play }
         switch action {
+        case .play: return model.canPresent
+        case .playHere: return model.canPresent && model.preview.displayedTicket == model.pdf?.id && model.layout != .editor
         case .newFile, .reload, .refresh: return model.root != nil
         case .export, .sync: return model.canExport
         case .zoomIn, .zoomOut, .zoomFit: return model.pdf != nil
@@ -327,7 +394,14 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private enum MenuAction: String {
         case startCenter, newDocument, open, openProject, sample, newFile, save, saveCopy, saveAll, reload, refresh, export, closeTab
         case find, findProject, settings, sidebar, editor, split, preview, files, outline, issues, typeset, live, sync
-        case zoomIn, zoomOut, zoomFit, documentation
+        case zoomIn, zoomOut, zoomFit, play, playHere, documentation
+    }
+
+    func prepareLaunch() {
+        // No request, document I/O, or wait on the main actor. A file opened
+        // immediately uses the same queue while AppKit builds the first view.
+        model.compiler.prewarm()
+        installMenu()
     }
 
     private func installMenu() {
@@ -379,6 +453,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             item("Files", .files), item("Outline", .outline), item("Typeset Issues", .issues), .separator(),
             item("Zoom In", .zoomIn, "+"), item("Zoom Out", .zoomOut, "-"),
             item("Fit PDF to Width", .zoomFit, "=", modifiers: shiftCommand), .separator(),
+            item("Play Slideshow", .play, "\r", modifiers: shiftCommand), item("Play from This Page", .playHere),
             standard("Toggle Full Screen", "toggleFullScreen:", "f", modifiers: [.command, .control]))
         let typeset = menu("Typeset")
         put(typeset, item("Typeset Now", .typeset, "\r"), item("Live Typesetting", .live), .separator(),

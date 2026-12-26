@@ -3,15 +3,16 @@ import Foundation
 import SwiftUI
 
 struct WelcomeView: View {
-    @ObservedObject var model: WorkspaceModel
+    let model: WorkspaceModel
     @ObservedObject var preferences: StudioPreferences
+    @ObservedObject var catalog: TemplateCatalog
     @Environment(\.displayScale) private var displayScale
-    @StudioState private var templateID = DocumentTemplate.article.id
+    @StudioState private var templateID = DocumentTemplate.defaultForNewDocument.id
     @StudioState private var filter = ""
     @StudioState private var modificationDates: [URL: Date] = [:]
     @FocusState private var filterFocused: Bool
+    @StudioState private var dismissingDraft: DraftRecoveryRecord?
 
-    private static let templates: [DocumentTemplate] = [.blank, .article, .notes]
     private static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
 
     var body: some View {
@@ -27,13 +28,74 @@ struct WelcomeView: View {
             }
         }
         .foregroundStyle(WelcomeColor.text)
+        .task { await catalog.loadIfNeeded() }
         .task(id: preferences.recent) {
             await loadModificationDates(for: preferences.recent.map(\.url))
         }
     }
 
     private var selectedTemplate: DocumentTemplate {
-        Self.templates.first { $0.id == templateID } ?? .blank
+        catalog.templates.first { $0.id == templateID } ?? .defaultForNewDocument
+    }
+
+    private var templateTools: some View {
+        HStack(spacing: 11) {
+            if case let .failed(message) = catalog.status {
+                Button {
+                    Task { await catalog.loadIfNeeded() }
+                } label: {
+                    Label("Retry Loading Templates", systemImage: "exclamationmark.circle")
+                }
+                .help(message)
+                .accessibilityHint(message)
+            } else {
+                Button {
+                    model.importTemplate { templateID = $0.uuidString }
+                } label: {
+                    Label("Add Template…", systemImage: "plus")
+                }
+                .help("Keep a personal copy of a self-contained Typst (.typ) file.")
+                .disabled(!catalog.canManage)
+                if let id = UUID(uuidString: selectedTemplate.id) {
+                    Button {
+                        model.removeTemplate(id, name: selectedTemplate.name) {
+                            if templateID == id.uuidString { templateID = DocumentTemplate.defaultForNewDocument.id }
+                        }
+                    } label: {
+                        Label("Remove…", systemImage: "trash")
+                    }
+                    .help("Remove the selected personal template.")
+                    .disabled(!catalog.canManage)
+                }
+                if catalog.status == .busy {
+                    ProgressView().controlSize(.small).accessibilityLabel("Loading personal templates")
+                }
+            }
+        }
+        .buttonStyle(.link)
+        .font(.system(size: 11))
+        .frame(height: 20, alignment: .leading)
+        .padding(.leading, 3)
+    }
+
+    @ViewBuilder private var createFromTemplate: some View {
+        let template = selectedTemplate
+        switch template.content {
+        case .text:
+            documentAction("Create from Template", subtitle: template.detail) { model.openTemplate(template) }
+        case .cucSlides:
+            if model.downloadingTemplateProject {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.small)
+                    Text("Downloading CUC Slides from GitHub…").font(.system(size: 11))
+                }
+                .frame(height: 36)
+            } else {
+                documentAction("Download & Create Project…", subtitle: "Requires internet; opens a new local folder.") {
+                    model.openTemplate(template)
+                }
+            }
+        }
     }
 
     private var documentsPane: some View {
@@ -63,18 +125,18 @@ struct WelcomeView: View {
                         .padding(.leading, 3)
                         .frame(width: 54, alignment: .leading)
                         .accessibilityHidden(true)
-                    WelcomeTemplatePicker(templates: Self.templates, selection: $templateID)
+                    WelcomeTemplatePicker(templates: catalog.templates, selection: $templateID)
                         .frame(maxWidth: .infinity)
                         .frame(height: 22)
                 }
-                .padding(.top, 20)
+                .padding(.top, 16)
 
-                documentAction("Create a local file…", subtitle: "Create a Typst file from the selected template.") {
-                    model.createLocalFile(from: selectedTemplate)
-                }
-                .padding(.top, 6)
+                templateTools
+                    .padding(.top, 3)
+                createFromTemplate
+                    .padding(.top, 5)
             }
-            .disabled(model.loadingProject)
+            .disabled(model.loadingProject || model.downloadingTemplateProject)
             .padding(.leading, 19)
             .padding(.trailing, 15)
             .padding(.top, 11)
@@ -177,6 +239,30 @@ struct WelcomeView: View {
                 .frame(height: 39, alignment: .top)
             hairline(vertical: false)
 
+            if !model.recoveryRecords.isEmpty {
+                Menu {
+                    ForEach(model.recoveryRecords) { record in
+                        Menu("\(record.sourceName) · \(record.updatedAt.formatted(date: .abbreviated, time: .shortened))") {
+                            Button("Open as Unsaved Copy") { model.recover(record) }
+                            Button("Delete Recovery Copy…", role: .destructive) { dismissingDraft = record }
+                        }
+                    }
+                } label: {
+                    Label("Recover Drafts (\(model.recoveryRecords.count))", systemImage: "clock.arrow.circlepath")
+                }
+                .disabled(model.loadingProject)
+                .padding(8)
+                .alert("Delete recovery copy?", isPresented: Binding(get: { dismissingDraft != nil },
+                    set: { if !$0 { dismissingDraft = nil } }), presenting: dismissingDraft) { record in
+                    Button("Delete Copy", role: .destructive) { model.dismissRecovery(record) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { record in
+                    Text("The recovered changes to \(record.sourceName) will be permanently deleted.")
+                }
+            }
+            if let message = model.recoveryStoreMessage {
+                Text(message).font(.caption).foregroundStyle(StudioColor.amber).padding(6)
+            }
             let recents = filteredRecents
             if recents.isEmpty {
                 emptyRecents
@@ -343,10 +429,6 @@ private struct WelcomeTemplatePicker: NSViewRepresentable {
         control.controlSize = .small
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
         control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        for template in templates {
-            control.addItem(withTitle: template.name)
-            control.lastItem?.representedObject = template.id
-        }
         control.setAccessibilityLabel("Template")
         control.target = context.coordinator
         control.action = #selector(Coordinator.selectTemplate(_:))
@@ -356,9 +438,17 @@ private struct WelcomeTemplatePicker: NSViewRepresentable {
     func updateNSView(_ control: NSPopUpButton, context: Context) {
         context.coordinator.selection = $selection
         control.isEnabled = isEnabled
-        if let index = templates.firstIndex(where: { $0.id == selection }), control.indexOfSelectedItem != index {
-            control.selectItem(at: index)
+        if control.itemArray.compactMap({ $0.representedObject as? String }) != templates.map(\.id)
+            || control.itemArray.map(\.title) != templates.map(\.name) {
+            control.removeAllItems()
+            for template in templates {
+                control.addItem(withTitle: template.name)
+                control.lastItem?.representedObject = template.id
+                control.lastItem?.toolTip = template.detail
+            }
         }
+        let index = templates.firstIndex(where: { $0.id == selection }) ?? 0
+        if control.indexOfSelectedItem != index { control.selectItem(at: index) }
     }
 
     final class Coordinator: NSObject {

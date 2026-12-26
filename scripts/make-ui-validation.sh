@@ -2,27 +2,38 @@
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/build-env.sh"
 
+case "${1:-}" in
+  --templates) TEMPLATES=1 ;;
+  "") TEMPLATES=0 ;;
+  *) printf 'Usage: bash scripts/make-ui-validation.sh [--templates]\n' >&2; exit 2 ;;
+esac
+
 if [[ ! -f "$ENGINE" ]]; then printf 'Build the embedded Typst library first.\n' >&2; exit 1; fi
 swift build "${SWIFT_ARGS[@]}" --configuration release --product Quillframe
 BIN="$(swift build "${SWIFT_ARGS[@]}" --configuration release --show-bin-path)"
 BASE="$(mktemp -d "$CACHE/ui-validation-XXXXXX")"
 PROJECT="$BASE/Studio Sample"
 APP="$BASE/Quillframe Validation.app"
-mkdir -p "$PROJECT" "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
 /usr/bin/install -m 0755 "$BIN/Quillframe" "$APP/Contents/MacOS/Quillframe"
 /usr/bin/install -m 0755 "$ENGINE" "$APP/Contents/Frameworks/libquillframe_typst.dylib"
 /usr/bin/install -m 0644 "$ROOT/packaging/Info.plist" "$APP/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleIdentifier -string "app.quillframe.validation.$(basename "$BASE")" "$APP/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleDisplayName -string 'Quillframe Validation' "$APP/Contents/Info.plist"
-/usr/bin/plutil -insert QuillframeFixturePath -string "$PROJECT" "$APP/Contents/Info.plist"
+if [[ "$TEMPLATES" == 0 ]]; then
+  mkdir "$PROJECT"
+  /usr/bin/plutil -insert QuillframeFixturePath -string "$PROJECT" "$APP/Contents/Info.plist"
+fi
 /usr/bin/plutil -remove CFBundleDocumentTypes "$APP/Contents/Info.plist"
 /usr/bin/plutil -remove UTExportedTypeDeclarations "$APP/Contents/Info.plist"
 
 build_icon "$BASE/Quillframe.iconset" "$APP/Contents/Resources/Quillframe.icns"
 
-# This project's disposable sources test multi-file tabs, a strong PDF color behind the
-# native export material, and source sync on a long wrapped paragraph.
-python3 - "$PROJECT" <<'PY'
+if [[ "$TEMPLATES" == 1 ]]; then
+  printf '%s\n' '= 个人模板测试' '' '这是一份可以重复新建的自定义模板。' > "$BASE/导入示例.typ"
+else
+  # Disposable sources exercise multi-file tabs, PDF backdrop color, and source sync.
+  python3 - "$PROJECT" <<'PY'
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
@@ -55,6 +66,8 @@ The quantity $lim_(n -> infinity) a_n$ is determined by the tail of the sequence
 #let cover = gradient.linear(rgb("#6841b5"), rose, angle: 0deg)
 ''', encoding='utf-8')
 PY
+fi
+build_notices "$BASE/engine-metadata.json" "$APP/Contents/Resources/Third-Party Notices.txt"
 /usr/bin/codesign --force --sign - "$APP/Contents/Frameworks/libquillframe_typst.dylib"
 /usr/bin/codesign --force --sign - "$APP"
 /usr/bin/codesign --verify --deep --strict "$APP"

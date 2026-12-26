@@ -113,6 +113,70 @@ struct ProjectStoreTests {
         }
     }
 
+    @Test func testSaveAcceptsMetadataOnlyChangesAndKeepsNewPermissions() throws {
+        try withFixture { fixture, _ in
+            let original = "\u{feff}= 旧标题\r\n"
+            let edited = "\u{feff}= 新标题\r\n"
+            let location = try add("文档/读我.typ", to: fixture, text: original)
+            let project = try ProjectStore.open(location)
+            let path = project.entry
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: location.path)
+            let baseline = try ProjectStore.read(path, in: project.root)
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: location.path)
+            let saved = try ProjectStore.save(edited, to: path, in: project.root, expected: baseline)
+            #expect(try Data(contentsOf: location) == Data(edited.utf8))
+            #expect(try attributes(location)[.posixPermissions] as? Int == 0o640)
+            try ProjectStore.save("再编辑\n", to: path, in: project.root, expected: saved)
+            #expect(try ProjectStore.read(path, in: project.root).text == "再编辑\n")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: project.root.path) == [path.name])
+        }
+    }
+
+    @Test func testNoOpSaveAfterTimestampChangeKeepsTheOriginalFile() throws {
+        try withFixture { _, root in
+            let path = try ProjectPath("读我.typ")
+            let initial = try ProjectStore.create(path, in: root, text: "= 标题\n")
+            let location = path.url(in: root)
+            let inode = try attributes(location)[.systemFileNumber] as? NSNumber
+            let touched = Date(timeIntervalSince1970: 1_700_000_000)
+            try FileManager.default.setAttributes([.modificationDate: touched], ofItemAtPath: location.path)
+
+            let checked = try ProjectStore.save(initial.text, to: path, in: root, expected: initial)
+            let current = try attributes(location)
+            #expect(current[.systemFileNumber] as? NSNumber == inode)
+            #expect(current[.modificationDate] as? Date == touched)
+            try ProjectStore.save("= 更新\n", to: path, in: root, expected: checked)
+            #expect(try ProjectStore.read(path, in: root).text == "= 更新\n")
+        }
+    }
+
+    @Test func testSaveRejectsDifferentBytesOnTheSameFileWithItsModificationTimeRestored() throws {
+        try withFixture { fixture, root in
+            let original = "= e\u{0301} é\n"
+            let external = "= é e\u{0301}\n"
+            let path = try ProjectPath("main.typ")
+            let location = try add(path.relativePath, to: fixture, text: original)
+            let originalDate = Date(timeIntervalSince1970: 1_700_000_000)
+            let inode = try attributes(location)[.systemFileNumber] as? NSNumber
+            try FileManager.default.setAttributes([.modificationDate: originalDate], ofItemAtPath: location.path)
+            let baseline = try ProjectStore.read(path, in: root)
+
+            // Same inode, byte count, apparent text, and mtime are not proof of unchanged contents.
+            try Data(external.utf8).write(to: location)
+            try FileManager.default.setAttributes([.modificationDate: originalDate], ofItemAtPath: location.path)
+            let current = try attributes(location)
+            #expect(current[.systemFileNumber] as? NSNumber == inode)
+            #expect(current[.modificationDate] as? Date == originalDate)
+            #expect(original == external && original.utf8.count == external.utf8.count)
+            #expect(throws: ProjectStoreError.conflict(path)) {
+                try ProjectStore.save("my edit", to: path, in: root, expected: baseline)
+            }
+            #expect(try Data(contentsOf: location) == Data(external.utf8))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.path) == [path.name])
+        }
+    }
+
     @Test func testMalformedUTF8AndNonregularEntriesAreRejected() throws {
         try withFixture { fixture, root in
             let path = try ProjectPath("broken.typ")

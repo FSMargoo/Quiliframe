@@ -18,8 +18,12 @@ VERSION="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$ROOT/
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   printf 'Invalid bundle version: %s\n' "$VERSION" >&2; exit 1
 fi
-if [[ -L "$ROOT/dist" ]]; then printf 'Refusing to use a symbolic-link dist directory.\n' >&2; exit 1; fi
-APP_ROOT="$ROOT/dist/$VERSION"
+# Keep extracted releases out of Spotlight's Apps results. ZIPs stay in dist.
+BUILDS="$ROOT/dist/Builds.noindex"
+if [[ -L "$ROOT/dist" || -L "$BUILDS" ]]; then
+  printf 'Refusing to use a symbolic-link build directory.\n' >&2; exit 1
+fi
+APP_ROOT="$BUILDS/$VERSION"
 APP="$APP_ROOT/Quillframe.app"
 if [[ -L "$APP_ROOT" || -L "$APP" || ( -e "$APP" && ! -f "$APP/Contents/Resources/Quillframe.build" ) ]]; then
   printf 'Refusing to overwrite an unrecognized bundle at %s.\n' "$APP" >&2
@@ -33,14 +37,21 @@ printf 'Quillframe app bundle, built from the local source tree.\n' > "$APP/Cont
 /usr/bin/plutil -lint -- "$APP/Contents/Info.plist"
 
 build_icon "$CACHE/Quillframe.iconset" "$APP/Contents/Resources/Quillframe.icns"
-TMPDIR="$ROOT/engine/.tmp" cargo metadata --manifest-path "$CARGO_MANIFEST" --format-version 1 --locked \
-  --offline --filter-platform aarch64-apple-darwin > "$CACHE/engine-metadata.json"
-python3 "$ROOT/packaging/notices.py" "$CACHE/engine-metadata.json" "$ROOT/packaging/font-licenses" \
-  "$APP/Contents/Resources/Third-Party Notices.txt"
+build_notices "$CACHE/engine-metadata.json" "$APP/Contents/Resources/Third-Party Notices.txt"
 
 /usr/bin/codesign --force --sign - "$APP/Contents/Frameworks/libquillframe_typst.dylib"
 /usr/bin/codesign --force --sign - "$APP"
 /usr/bin/codesign --verify --deep --strict "$APP"
+
+# Running the verification executable can register this build as a launch target.
+# Remove just this registration on success or failure, never the installed app.
+unregister_build() {
+  local register=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+  if [[ -x "$register" && -d "$APP" && ! -L "$APP" && "$(cd "$APP" && pwd -P)" == "$APP" ]]; then
+    "$register" -u "$APP" || printf 'Could not unregister build: %s\n' "$APP" >&2
+  fi
+}
+trap unregister_build EXIT
 "$APP/Contents/MacOS/Quillframe" --verify-engine
 "$APP/Contents/MacOS/Quillframe" --verify-workbench
 ZIP="$ROOT/dist/Quillframe-$VERSION-macOS-arm64.zip"

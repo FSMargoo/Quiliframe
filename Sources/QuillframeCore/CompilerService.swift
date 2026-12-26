@@ -103,6 +103,12 @@ public final class CompilerService: @unchecked Sendable {
         self.libraryURL = libraryURL
     }
 
+    /// Queue font discovery without a source request or a preview ticket.
+    /// Real work on the same queue reuses the handle and still reports errors.
+    public func prewarm() {
+        queue.async(qos: .utility) { [weak self] in _ = try? self?.loadEngine() }
+    }
+
     public func prepare() async throws -> String {
         try await perform { try $0.loadEngine().version() }
     }

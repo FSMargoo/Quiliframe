@@ -75,18 +75,37 @@ struct TypstLexer {
 
     enum PairingSite { case literal, string, math, markupOrCode }
 
-    static func pairingSite(in units: ArraySlice<UInt16>, startingIn state: State) -> PairingSite {
-        // An odd trailing backslash escapes the delimiter the user is about to type.
-        guard units.reversed().prefix(while: { $0 == 92 }).count.isMultiple(of: 2) else { return .literal }
+    enum InputScope { case prose, code, math }
+    struct InputSite {
+        let pairing: PairingSite
+        let scope: InputScope
+    }
+
+    static func inputSite(in units: ArraySlice<UInt16>, startingIn state: State) -> InputSite {
         var scanner = Scanner(units, state: state, collectTokens: false)
         scanner.scan(finishingLine: false)
-        guard !scanner.lineComment, scanner.state.blockCommentDepth == 0, scanner.state.rawDelimiter == 0 else { return .literal }
-        if scanner.state.inString { return .string }
-        // An inline #expression ends before a dollar. E.g. in `$#x|$`, the next dollar closes math.
-        if case .code(.atom(first: false)) = scanner.mode {
-            return scanner.state.modes.dropLast().last == .math ? .math : .markupOrCode
+        guard !scanner.lineComment, scanner.state.blockCommentDepth == 0, scanner.state.rawDelimiter == 0 else {
+            return InputSite(pairing: .literal, scope: .prose)
         }
-        return scanner.mode == .math ? .math : .markupOrCode
+        let escaped = !units.reversed().prefix(while: { $0 == 92 }).count.isMultiple(of: 2)
+        if scanner.state.inString { return InputSite(pairing: escaped ? .literal : .string, scope: .prose) }
+
+        // An inline #expression ends before a dollar. In `$#x|$` the next dollar closes
+        // math, but while still typing the identifier we are in a code expression.
+        var surrounding = scanner.mode
+        let scope: InputScope
+        if case .code(.atom(first: false)) = scanner.mode, let parent = scanner.state.modes.dropLast().last {
+            surrounding = parent
+        }
+        switch scanner.mode {
+        case .math: scope = .math
+        case .markup: scope = .prose
+        case .code(.atom(first: false)) where [41, 93, 125, 34, 96].contains(units.last):
+            scope = surrounding == .math ? .math : .prose
+        case .code: scope = .code
+        }
+        // A backslash prevents pairing, but must not switch keyboards in the middle of an escape.
+        return InputSite(pairing: escaped ? .literal : surrounding == .math ? .math : .markupOrCode, scope: scope)
     }
 
     private struct Scanner {

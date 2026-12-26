@@ -144,7 +144,11 @@ struct CompletionTests {
             type(character, key: 0, in: window)
             try await waitFor { !surface.completions.panel.isHidden }
             let recorded = await recorder.requests
-            #expect(recorded.first?.source == prefix + character)
+            let request = try #require(recorded.first)
+            let beforeCaret = prefix + character
+            // The import path is now a paired string; completion gets both quotes.
+            #expect(request.source == beforeCaret + (character == "\"" ? "\"" : ""))
+            #expect(request.utf8Offset == beforeCaret.utf8.count)
         }
     }
 

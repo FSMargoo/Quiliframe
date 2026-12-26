@@ -70,7 +70,7 @@ final class PreviewSurface: NSView {
         invalidTicket = nil
         displayedData = nil
         displayedTicket = nil
-        front?.removeFromSuperview()
+        front?.retire()
         front = nil
     }
 
@@ -83,9 +83,19 @@ final class PreviewSurface: NSView {
     }
 
     func applyReveal() {
-        guard active, let commands, let front, let ticket = displayedTicket,
-              let whereTo = commands.takeReveal(for: ticket) else { return }
-        front.reveal(whereTo)
+        guard active, let commands, let front, let ticket = displayedTicket, desired?.id == ticket,
+              let reveal = commands.reveal(for: ticket) else { return }
+        commands.consume(reveal)
+        if reveal.followsEditor {
+            if !front.isUserNavigating { front.follow(reveal.location) }
+        } else {
+            front.reveal(reveal.location)
+        }
+    }
+
+    private func stagedFollow(for ticket: UUID) -> PreviewCommands.Reveal? {
+        guard let reveal = commands?.reveal(for: ticket), reveal.followsEditor else { return nil }
+        return reveal
     }
 
     private func isWanted(_ ticket: UUID, in epoch: UUID) -> Bool {
@@ -93,7 +103,7 @@ final class PreviewSurface: NSView {
     }
 
     private func prepareNext() {
-        guard active, !bounds.isEmpty, preparation == nil, let desired,
+        guard active, !bounds.isEmpty, preparation == nil, front?.isUserNavigating != true, let desired,
               desired.id != displayedTicket, desired.id != invalidTicket else { return }
         let epoch = self.epoch
         let previous = displayedData
@@ -106,6 +116,7 @@ final class PreviewSurface: NSView {
                     // Same paper, new source map. Don't reset native selection or scroll.
                     displayedTicket = desired.id
                     front?.clearMarker()
+                    commands?.report(from: self)
                     applyReveal()
                 case .invalid:
                     invalidTicket = desired.id
@@ -123,11 +134,12 @@ final class PreviewSurface: NSView {
         replacement.alphaValue = 0
         addSubview(replacement, positioned: .below, relativeTo: front)
         defer {
-            if front !== replacement { replacement.removeFromSuperview() }
+            if front !== replacement { replacement.retire() }
         }
         var documentInstalled = false
-        while isWanted(snapshot.id, in: epoch) {
+        while isWanted(snapshot.id, in: epoch), front?.isUserNavigating != true {
             let viewport = front?.viewport ?? commands?.savedViewport ?? PreviewViewport()
+            let follow = stagedFollow(for: snapshot.id)
             let frame = bounds
             let backingScale = window?.backingScaleFactor ?? 2
             let layoutStarted = ContinuousClock.now
@@ -138,15 +150,19 @@ final class PreviewSurface: NSView {
             } else {
                 replacement.restore(viewport)
             }
+            if let follow { replacement.follow(follow.location) }
             let layout = replacement.paperLayout(backingScale: backingScale)
             lastLayoutTime = ContinuousClock.now - layoutStarted
             let image = await paint(layout, snapshot.data)
-            guard isWanted(snapshot.id, in: epoch) else { return }
-            // Scrolling or resizing while the worker painted invalidates only the
-            // paper it painted, never the currently displayed view.
+            guard isWanted(snapshot.id, in: epoch), front?.isUserNavigating != true else { return }
+            // Capture the newest pan and zoom, and drop stale caret positions.
+            // PDFKit can also settle its own clip geometry while we waited.
             guard bounds == frame, window?.backingScaleFactor ?? 2 == backingScale,
-                  viewport == (front?.viewport ?? commands?.savedViewport ?? PreviewViewport()) else { continue }
+                  viewport == (front?.viewport ?? commands?.savedViewport ?? PreviewViewport()),
+                  follow?.id == stagedFollow(for: snapshot.id)?.id,
+                  layout.matches(replacement.paperLayout(backingScale: backingScale)) else { continue }
             guard let image else { invalidTicket = snapshot.id; return }
+            if let follow { commands?.consume(follow) }
             commit(replacement, image: image, snapshot: snapshot)
             return
         }
@@ -166,7 +182,7 @@ final class PreviewSurface: NSView {
         displayedTicket = snapshot.id
         displayedData = snapshot.data
         replacement.alphaValue = 1
-        old?.removeFromSuperview()
+        old?.retire()
         if transferFocus { window?.makeFirstResponder(replacement) }
         CATransaction.commit()
         lastInstallTime = ContinuousClock.now - started
@@ -174,9 +190,19 @@ final class PreviewSurface: NSView {
         replacement.onViewportChange = { [weak self, weak replacement] in
             guard let self, self.front === replacement else { return }
             self.commands?.report(from: self)
+            self.prepareNext()
         }
-        replacement.onSourceClick = { [weak self, weak replacement] location in
-            guard let self, self.front === replacement, let ticket = self.displayedTicket else { return }
+        replacement.onUserNavigation = { [weak self, weak replacement] in
+            guard let self, self.front === replacement else { return }
+            self.commands?.userNavigated()
+        }
+        replacement.sourceClickState = { [weak self, weak replacement] in
+            guard let self, let replacement, self.active, self.front === replacement,
+                  let ticket = self.displayedTicket else { return nil }
+            return (ticket, self.desired?.id == ticket && self.commands?.isPickingSource == true)
+        }
+        replacement.onSourceClick = { [weak self, weak replacement] location, ticket in
+            guard let self, let replacement, self.active, self.front === replacement, self.displayedTicket == ticket else { return }
             self.onSourceClick?(location, ticket)
         }
         commands?.report(from: self)

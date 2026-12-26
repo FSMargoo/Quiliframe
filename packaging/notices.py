@@ -44,7 +44,9 @@ def main() -> None:
                 notices[text].append(f"{label} ({path.name})")
     for text, labels in notices.items():
         report += ["", "-" * 72, "Distributed with:", *labels, "", text]
-    report += ["", "=" * 72, "NOTICES FOR THE UNMODIFIED FONTS BUNDLED BY TYPST ASSETS"]
+    report += ["", "=" * 72, "BUNDLED FONT NOTICES", "",
+               "CMU Serif (Computer Modern Unicode 0.7.0) by Andrey V. Panov, unmodified:",
+               "https://ctan.org/pkg/cm-unicode • https://cm-unicode.sourceforge.io/"]
     for path in sorted(font_directory.iterdir()):
         if path.is_file() and not path.name.startswith("."):
             report += ["", "-" * 72, path.name, "", read_notice(path)]

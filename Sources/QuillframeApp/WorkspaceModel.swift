@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 import QuillframeCore
 import QuillframeEditor
 import QuillframeWorkspace
@@ -30,17 +31,32 @@ enum WorkspaceLayout: String, CaseIterable, Identifiable {
     }
 }
 
-struct OpenDocument: Identifiable {
-    let id: UUID
+struct OpenDocument: Identifiable, Sendable {
+    var id: UUID
     var path: ProjectPath
-    var text: String
-    var snapshot: FileSnapshot?
+    var text: String { didSet { updateDirtyState() } }
+    var snapshot: FileSnapshot? { didSet { updateDirtyState() } }
+    var generation: UInt64
     let baseline: String
     let requiresInitialSave: Bool
     var name: String { path.name }
-    var isDirty: Bool {
-        if let snapshot { return !snapshot.text.utf8.elementsEqual(text.utf8) }
-        return requiresInitialSave || !baseline.utf8.elementsEqual(text.utf8)
+    private(set) var isDirty = false
+
+    // Compare literal bytes only when either side changes, not when a view
+    // requests a title or the window asks about other tabs during typing.
+    private mutating func updateDirtyState() {
+        isDirty = (snapshot == nil && requiresInitialSave) || !matches(snapshot?.text ?? baseline)
+    }
+
+    func matches(_ other: String) -> Bool {
+        // Most keystrokes change byte count. Don't walk the entire common
+        // prefix of a long manuscript for insertions or deletions near EOF.
+        var current = text, candidate = other
+        return current.withUTF8 { a in
+            candidate.withUTF8 { b in
+                a.count == b.count && (a.baseAddress == b.baseAddress || a.elementsEqual(b))
+            }
+        }
     }
 
     init(id: UUID = UUID(), path: ProjectPath, text: String, snapshot: FileSnapshot? = nil, requiresInitialSave: Bool = false) {
@@ -48,9 +64,18 @@ struct OpenDocument: Identifiable {
         self.path = path
         self.text = text
         self.snapshot = snapshot
+        self.generation = 0
         self.baseline = text
         self.requiresInitialSave = requiresInitialSave
+        updateDirtyState()
     }
+}
+
+struct DocumentTab: Identifiable, Equatable {
+    let id: UUID
+    let path: ProjectPath
+    let isDirty: Bool
+    var name: String { path.name }
 }
 
 struct PDFSnapshot: Identifiable, Sendable {
@@ -99,85 +124,174 @@ struct ToastMessage: Identifiable, Equatable {
 }
 
 @MainActor
-final class WorkspaceModel: ObservableObject {
+@Observable
+final class WorkspaceModel {
     let preferences: StudioPreferences
+    let templateCatalog: TemplateCatalog
     let compiler: CompilerService
-    weak var window: NSWindow?
+    let recoveryStore: DraftRecoveryStore
+    @ObservationIgnored weak var window: NSWindow?
+    @ObservationIgnored var onWindowChange: (() -> Void)?
 
-    @Published var presentsWelcome = true
-    @Published var presentsSettings = false
-    @Published private(set) var exportsWholeProject = false
-    @Published var isExporting = false
-    @Published var layout: WorkspaceLayout = .split
-    @Published var navigator: NavigatorMode = .files
-    @Published var sidebarVisible = true
-    @Published var fileFilter = ""
-    @Published var searchQuery = "" { didSet { if oldValue != searchQuery { updateSearch() } } }
-    @Published var searchCaseSensitive = false { didSet { if oldValue != searchCaseSensitive { updateSearch() } } }
-    @Published var searchEntireProject = true { didSet { if oldValue != searchEntireProject { updateSearch() } } }
-    @Published var searchFocusRequest = UUID()
-    @Published var replacement = ""
-    @Published var activeDocumentID: UUID?
-    @Published var documents: [OpenDocument] = []
-    @Published var project: TypstProject?
-    @Published var files: [ProjectPath] = []
-    @Published var entry: ProjectPath?
-    @Published private(set) var outline: [OutlineItem] = []
-    @Published private(set) var selection = EditorPosition(line: 1, column: 1)
-    @Published private(set) var wordCount = 0
-    @Published private(set) var jump: EditorJump?
-    @Published private(set) var editorFocusRequest: UUID?
-    @Published private(set) var searchGroups: [SearchGroup] = []
-    @Published private(set) var searchTruncated = false
-    @Published private(set) var searching = false
-    @Published private(set) var loadingProject = false
-    @Published private(set) var diagnosticMessage: String?
-    @Published private(set) var diagnostics: [CompilerDiagnostic] = []
-    @Published private(set) var pdf: PDFSnapshot?
-    @Published private(set) var typesetStatus: TypesetStatus = .idle
-    @Published private(set) var engineVersion: String?
-    @Published private(set) var toastMessage: ToastMessage?
-    @Published private(set) var sessionID = UUID()
+    var presentsWelcome = true {
+        didSet {
+            guard presentsWelcome != oldValue else { return }
+            onWindowChange?()
+            if presentsWelcome {
+                presentation.end()
+                cancelEditorFollow()
+                preview.cancelSourcePicking()
+            }
+        }
+    }
+    var presentsSettings = false
+    private(set) var exportsWholeProject = false
+    var isExporting = false
+    var layout: WorkspaceLayout = .split {
+        didSet {
+            if layout != .split { cancelEditorFollow() }
+            if layout == .editor { preview.cancelSourcePicking() }
+        }
+    }
+    private(set) var followsEditorInPreview = true
+    var navigator: NavigatorMode = .files
+    var sidebarVisible = true
+    var fileFilter = ""
+    var searchQuery = "" { didSet { if oldValue != searchQuery { updateSearch() } } }
+    var searchCaseSensitive = false { didSet { if oldValue != searchCaseSensitive { updateSearch() } } }
+    var searchEntireProject = true { didSet { if oldValue != searchEntireProject { updateSearch() } } }
+    var searchFocusRequest = UUID()
+    var replacement = ""
+    var activeDocumentID: UUID?
+    // Chrome observes just the lightweight tab projection. Editing an already
+    // dirty buffer doesn't invalidate the toolbar, tab strip or file rows.
+    private(set) var tabs: [DocumentTab] = []
+    var documents: [OpenDocument] = [] {
+        didSet {
+            let unchanged = tabs.elementsEqual(documents) { tab, file in
+                tab.id == file.id && tab.path == file.path && tab.isDirty == file.isDirty
+            }
+            guard !unchanged else { return }
+            tabs = documents.map { DocumentTab(id: $0.id, path: $0.path, isDirty: $0.isDirty) }
+        }
+    }
+    var project: TypstProject?
+    var files: [ProjectPath] = []
+    var entry: ProjectPath?
+    private(set) var outline: [OutlineItem] = [] { didSet { updateActiveHeading() } }
+    private(set) var activeOutlineLine: Int?
+    @ObservationIgnored private(set) var selection = EditorPosition(line: 1, column: 1) {
+        didSet { if selection.line != oldValue.line { updateActiveHeading() } }
+    }
+    private(set) var wordCount = 0
+    private(set) var jump: EditorJump?
+    private(set) var editorFocusRequest: UUID?
+    private(set) var searchGroups: [SearchGroup] = []
+    private(set) var searchTruncated = false
+    private(set) var searching = false
+    private(set) var loadingProject = false
+    private(set) var downloadingTemplateProject = false
+    private(set) var diagnosticMessage: String?
+    private(set) var diagnostics: [CompilerDiagnostic] = []
+    private(set) var pdf: PDFSnapshot?
+    private(set) var typesetStatus: TypesetStatus = .idle
+    private(set) var engineVersion: String?
+    private(set) var toastMessage: ToastMessage?
+    private(set) var sessionID = UUID()
+    var recoveryRecords: [DraftRecoveryRecord] = []
+    var recoveryStoreMessage: String?
+
+    @ObservationIgnored var journalGenerations: [UUID: UInt64] = [:]
+    @ObservationIgnored var recoveryIO: Task<Void, Never>?
+    @ObservationIgnored var recoveryCleanupID: UUID?
+    @ObservationIgnored var recoveryRefreshID = UUID()
 
     let preview = PreviewCommands()
-    private var compilation = CompileScheduler()
-    private var loadID = UUID()
-    private var fileOpenID = UUID()
-    private var syncID = UUID()
-    private var deferredCompile: Task<Void, Never>?
-    private var queuedAutomaticCompile = false
-    private var deferredAnalysis: Task<Void, Never>?
-    private var searchTask: Task<Void, Never>?
-    private var toastTask: Task<Void, Never>?
+    let presentation = PresentationController()
+    @ObservationIgnored private var compilation = CompileScheduler()
+    private var isStudioSample = false
+    @ObservationIgnored private var loadID = UUID()
+    @ObservationIgnored private var fileOpenID = UUID()
+    @ObservationIgnored private var listingID = UUID()
+    @ObservationIgnored private var syncID = UUID()
+    @ObservationIgnored private var editorFollow: Task<Void, Never>?
+    @ObservationIgnored private var followRequest: FollowRequest?
+    @ObservationIgnored private var pendingFollowInteraction: UInt64?
+    @ObservationIgnored private var reverseJumpID: UUID?
+    @ObservationIgnored private var deferredCompile: Task<Void, Never>?
+    @ObservationIgnored private var queuedAutomaticCompile = false
+    @ObservationIgnored private var deferredAnalysis: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored var autoSaveTimer: Task<Void, Never>?
+    @ObservationIgnored var finishingClose = false
+    let autoSaveMinute: Duration
+    @ObservationIgnored var saveTasks: [UUID: Task<Bool, Never>] = [:]
+    var saveIssues: [UUID: String] = [:]
+
+    var autoSaveIssue: String? {
+        let issues = tabs.compactMap { saveIssues[$0.id] }
+        return issues.isEmpty ? nil : issues.joined(separator: "\n")
+    }
+    var needsClosePermission: Bool { hasUnsavedChanges || !saveTasks.isEmpty || recoveryIO != nil }
+
+    private struct FollowRequest: Equatable {
+        let ticket: UUID
+        let documentID: UUID
+        let position: EditorPosition
+        let interaction: UInt64
+    }
 
     var root: URL? { project?.root }
     var activeDocument: OpenDocument? { documents.first { $0.id == activeDocumentID } }
-    var hasDocuments: Bool { !documents.isEmpty }
+    var activeTabPath: ProjectPath? { tabs.first { $0.id == activeDocumentID }?.path }
+    var hasDocuments: Bool { !tabs.isEmpty }
     var hasUnsavedChanges: Bool { documents.contains(where: \.isDirty) }
     var canExport: Bool {
         guard case .success = typesetStatus, let pdf else { return false }
         return pdf.revision == compilation.revision
     }
     var isPreviewCurrent: Bool { canExport }
+    var canPickSource: Bool {
+        isPreviewCurrent && layout != .editor && !presentsWelcome && preview.displayedTicket == pdf?.id
+    }
     var issueCount: Int { diagnostics.count + (diagnosticMessage == nil ? 0 : 1) }
     var projectName: String {
         if let root { return root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent }
-        return entry?.name == DocumentTemplate.studio.filename ? "Studio sample" : "Untitled project"
+        return isStudioSample ? "Studio sample" : "Untitled project"
     }
-    var activeOutlineLine: Int? {
-        outline.last(where: { $0.line <= selection.line })?.line
+    private func updateActiveHeading() {
+        let headings = outline
+        var lo = 0, hi = headings.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if headings[mid].line <= selection.line { lo = mid + 1 } else { hi = mid }
+        }
+        let line = lo == 0 ? nil : headings[lo - 1].line
+        if activeOutlineLine != line { activeOutlineLine = line }
     }
 
-    init(preferences: StudioPreferences, compiler: CompilerService = CompilerService()) {
+    init(preferences: StudioPreferences, templateDirectory: URL?, compiler: CompilerService = CompilerService(),
+         recoveryStore: DraftRecoveryStore? = DraftRecoveryStore.standardDirectory.map(DraftRecoveryStore.init(directory:)),
+         autoSaveMinute: Duration = .seconds(60)) {
+        self.autoSaveMinute = autoSaveMinute
         self.preferences = preferences
+        self.templateCatalog = TemplateCatalog(directory: templateDirectory)
         self.compiler = compiler
+        self.recoveryStore = recoveryStore ?? DraftRecoveryStore(directory:
+            FileManager.default.temporaryDirectory.appendingPathComponent("Quillframe-Recovery", isDirectory: true))
+        Task { await refreshRecoveryRecords() }
     }
 
-    func openWorkspace(_ url: URL, replacingConfirmed: Bool = false) {
+    func openWorkspace(_ url: URL, replacingConfirmed: Bool = false, beforeError: (() -> Void)? = nil) {
         let request = UUID()
         loadID = request
         loadingProject = true
+        let editing = documents.map(\.generation)
+        let baselines = documents.map(\.snapshot)
+        let pending = Array(saveTasks.values)
         Task { [weak self] in
+            for save in pending { _ = await save.value }
             let result = await Task.detached(priority: .userInitiated) { () -> Result<LoadedProject, Error> in
                 Result { try LoadedProject(url) }
             }.value
@@ -185,41 +299,92 @@ final class WorkspaceModel: ObservableObject {
             loadingProject = false
             switch result {
             case let .success(loaded):
-                if replacingConfirmed {
-                    install(loaded)
-                } else {
+                if !saveTasks.isEmpty || baselines != documents.map(\.snapshot) ||
+                    (hasUnsavedChanges && (!replacingConfirmed || editing != documents.map(\.generation))) {
                     withClosePermission { [weak self] in
                         guard let self, request == self.loadID else { return }
-                        self.install(loaded)
+                        // Save in the prompt may have replaced the very file we just read.
+                        self.openWorkspace(url, replacingConfirmed: true, beforeError: beforeError)
                     }
+                } else {
+                    install(loaded)
                 }
-            case let .failure(error): showError(error, title: "Couldn’t open project")
+            case let .failure(error):
+                beforeError?()
+                showError(error, title: "Couldn’t open project")
             }
         }
     }
 
-    func openTemplate(_ template: DocumentTemplate) {
+    func openTemplate(_ template: DocumentTemplate = .defaultForNewDocument) {
+        guard !downloadingTemplateProject else { return }
+        guard case let .text(filename, source) = template.content else {
+            chooseCUCSlideProjectFolder()
+            return
+        }
         let request = UUID()
         loadID = request
         loadingProject = false
         withClosePermission { [weak self] in
             guard let self, request == self.loadID else { return }
             do {
-                let path = try ProjectPath(template.filename)
-                beginSession(project: nil, file: OpenDocument(path: path, text: template.source,
-                    requiresInitialSave: template.id != DocumentTemplate.studio.id && !template.source.isEmpty), files: [path])
+                let path = try ProjectPath(filename)
+                let isSample = template.id == DocumentTemplate.studio.id
+                let needsSave = !isSample && template.id != DocumentTemplate.blank.id
+                beginSession(project: nil, file: OpenDocument(path: path, text: source,
+                    requiresInitialSave: needsSave), files: [path], studioSample: isSample)
             } catch { showError(error) }
+        }
+    }
+
+    func recover(_ record: DraftRecoveryRecord) {
+        guard !loadingProject, recoveryRecords.contains(record),
+              let path = try? ProjectPath(record.sourceName), path.isTypst else { return }
+        withClosePermission { [weak self] in
+            guard let self else { return }
+            // Reopen as a draft, never bind a recovered buffer to a disk revision
+            // that may have changed since the crash.
+            var draft = OpenDocument(id: record.id, path: path, text: record.text, requiresInitialSave: true)
+            draft.generation = record.generation
+            beginSession(project: nil, file: draft, files: [path])
+            recoveryRecords.removeAll { $0.id == record.id }
+            journalGenerations[record.id] = record.generation
+            announce("Opened recovery copy. Save to choose a location.", icon: "clock.arrow.circlepath")
+        }
+    }
+
+    func createCUCSlideProject(in parent: URL) {
+        guard !downloadingTemplateProject else { return }
+        let request = loadID
+        let session = sessionID
+        downloadingTemplateProject = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { downloadingTemplateProject = false }
+            do {
+                let directory = try await CUCSlideProject.install(in: parent)
+                // Don't replace a workspace the user opened during the download.
+                if request == loadID, session == sessionID { openWorkspace(directory) }
+                else { announce("Created \(directory.lastPathComponent)") }
+            } catch { showError(error, title: "Couldn’t create CUC Slides") }
         }
     }
 
     private func install(_ loaded: LoadedProject) {
         let file = OpenDocument(path: loaded.project.entry, text: loaded.snapshot.text, snapshot: loaded.snapshot)
-        beginSession(project: loaded.project, file: file, files: loaded.files, wholeProject: loaded.openedDirectory)
+        // The navigator can arrive after the editor and initial compile. Its
+        // directory walk must not delay typing, even for a standalone file.
+        beginSession(project: loaded.project, file: file, files: [file.path], wholeProject: loaded.openedDirectory)
+        loadFileList(for: loaded.project)
         preferences.remember(loaded.originalURL, title: loaded.originalURL.lastPathComponent)
         if preferences.remembersSystemRecents { NSDocumentController.shared.noteNewRecentDocumentURL(loaded.originalURL) }
     }
 
-    private func beginSession(project: TypstProject?, file: OpenDocument, files: [ProjectPath], wholeProject: Bool = false) {
+    private func beginSession(project: TypstProject?, file: OpenDocument, files: [ProjectPath],
+                              wholeProject: Bool = false, studioSample: Bool = false) {
+        presentation.end()
+        finishAutoSaveSession()
+        isStudioSample = studioSample
         sessionID = UUID()
         self.project = project
         self.exportsWholeProject = wholeProject
@@ -230,11 +395,12 @@ final class WorkspaceModel: ObservableObject {
         preview.reset()
         diagnostics = []
         diagnosticMessage = nil
-        navigator = file.name == DocumentTemplate.studio.filename && project == nil ? .outline : .files
+        navigator = studioSample ? .outline : .files
         fileFilter = ""
         if layout == .preview { layout = .split }
         presentsWelcome = false
         setActive(file.id)
+        restartAutoSaveTimer()
         updateSearch()
         invalidateCompile(schedule: false)
         requestCompile()
@@ -247,6 +413,8 @@ final class WorkspaceModel: ObservableObject {
         window?.representedURL = root.map { document.path.url(in: $0) }
         focusEditor()
         guard activeDocumentID != id else { return }
+        cancelEditorFollow()
+        preview.cancelReveal()
         activeDocumentID = id
         outline = []
         wordCount = 0
@@ -261,24 +429,51 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func edit(_ text: String, in id: UUID) {
-        guard let index = documents.firstIndex(where: { $0.id == id }), !documents[index].text.utf8.elementsEqual(text.utf8) else { return }
-        documents[index].text = text
-        window?.isDocumentEdited = hasUnsavedChanges
+        guard let index = documents.firstIndex(where: { $0.id == id }), !documents[index].matches(text) else { return }
+        var document = documents[index]
+        document.text = text
+        document.generation &+= 1
+        documents[index] = document
+        if let window {
+            let dirty = hasUnsavedChanges
+            if window.isDocumentEdited != dirty { window.isDocumentEdited = dirty }
+        }
+        reverseJumpID = nil
+        if !documents[index].isDirty && saveTasks[id] == nil { clearSavedState(documents[index]) }
         invalidateCompile(schedule: preferences.settings.liveTypesetting)
         if activeDocumentID == id { analyze() }
+        queueEditorFollow()
         updateSearch()
     }
 
-    func reportSelection(_ position: EditorPosition, in id: UUID) {
-        guard activeDocumentID == id, selection.line != position.line || selection.column != position.column else { return }
+    func reportSelection(_ position: EditorPosition, in id: UUID, interaction: UInt64) {
+        guard activeDocumentID == id else { return }
+        if let reverseJumpID, jump?.id == reverseJumpID, jump?.line == position.line, jump?.column == position.column {
+            self.reverseJumpID = nil
+            if selection != position { selection = position }
+            return
+        }
+        guard selection != position else { return }
         selection = position
+        // The editor batches selection callbacks onto the next run-loop turn.
+        // A PDF action after the original caret event still has priority.
+        guard interaction == preview.interactionRevision else { return }
+        syncID = UUID()
+        reverseJumpID = nil
+        preview.cancelReveal()
+        queueEditorFollow()
     }
 
-    func navigate(to path: ProjectPath, target: EditorJump? = nil, enginePosition: (line: Int, byteColumn: Int)? = nil) {
+    func navigate(to path: ProjectPath, target: EditorJump? = nil, enginePosition: (line: Int, byteColumn: Int)? = nil,
+                  while isCurrent: @escaping () -> Bool = { true }) {
+        guard isCurrent() else { return }
+        reverseJumpID = nil
         func applyNavigation(in text: String) {
             if let enginePosition {
                 let column = SourceCoordinates.scalarColumn(fromUTF8: enginePosition.byteColumn, line: enginePosition.line, in: text)
-                apply(EditorJump(line: enginePosition.line, column: column))
+                let target = EditorJump(line: enginePosition.line, column: column)
+                reverseJumpID = target.id
+                apply(target)
             } else {
                 apply(target)
             }
@@ -301,7 +496,7 @@ final class WorkspaceModel: ObservableObject {
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try ProjectStore.read(path, in: root) }
             }.value
-            guard currentSession == sessionID, request == fileOpenID else { return }
+            guard currentSession == sessionID, request == fileOpenID, isCurrent() else { return }
             switch result {
             case let .success(snapshot):
                 if let current = documents.first(where: { $0.path == path }) {
@@ -355,6 +550,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func closeTab(_ id: UUID) {
+        if let save = saveTasks[id] {
+            Task { _ = await save.value; closeTab(id) }
+            return
+        }
         guard let document = documents.first(where: { $0.id == id }) else { return }
         if documents.count == 1 {
             withClosePermission { [weak self] in self?.closeProject() }
@@ -375,6 +574,7 @@ final class WorkspaceModel: ObservableObject {
     private func removeTab(_ id: UUID) {
         guard let index = documents.firstIndex(where: { $0.id == id }) else { return }
         let losesEdits = documents[index].isDirty
+        clearSavedState(documents[index])
         documents.remove(at: index)
         if activeDocumentID == id, !documents.isEmpty {
             setActive(documents[min(index, documents.count - 1)].id)
@@ -387,13 +587,29 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func closeProject() {
+        presentation.end()
+        finishAutoSaveSession()
+        isStudioSample = false
         sessionID = UUID()
         loadID = UUID()
         fileOpenID = UUID()
         loadingProject = false
+        deferredAnalysis?.cancel()
+        deferredAnalysis = nil
+        toastTask?.cancel()
+        toastTask = nil
+        toastMessage = nil
         documents = []
         files = []
+        fileFilter = ""
         activeDocumentID = nil
+        outline = []
+        wordCount = 0
+        selection = EditorPosition(line: 1, column: 1)
+        jump = nil
+        editorFocusRequest = nil
+        syncID = UUID()
+        reverseJumpID = nil
         entry = nil
         project = nil
         exportsWholeProject = false
@@ -407,24 +623,83 @@ final class WorkspaceModel: ObservableObject {
         updateSearch()
     }
 
-    func refreshProject() {
-        guard let root else { requestCompile(); return }
-        let token = sessionID
-        Task {
-            let result = await Task.detached(priority: .utility) { Result { try ProjectStore.listFiles(in: root) } }.value
-            guard token == sessionID else { return }
+    func attachSavedDraft(_ id: UUID, in root: URL, snapshot: FileSnapshot) {
+        guard let index = documents.firstIndex(where: { $0.id == id }) else { return }
+        isStudioSample = false
+        project = TypstProject(root: root, entry: snapshot.path)
+        documents[index].path = snapshot.path
+        documents[index].snapshot = snapshot
+        clearSavedState(documents[index])
+        entry = snapshot.path
+        files = [snapshot.path]
+        setActive(id)
+        refreshProject(reloadingCleanTabs: false)
+    }
+
+    private func loadFileList(for project: TypstProject) {
+        let token = UUID()
+        listingID = token
+        let session = sessionID
+        Task { [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                Result { try ProjectStore.listFiles(in: project.root) }
+            }.value
+            guard let self, session == sessionID, token == listingID, root == project.root else { return }
             switch result {
-            case let .success(paths):
-                files = paths
-                updateSearch()
-                invalidateCompile(schedule: false)
-                requestCompile()
-            case let .failure(error): showError(error, title: "Couldn’t refresh the project")
+            case .success(var paths):
+                if !paths.contains(project.entry) { paths.insert(project.entry, at: 0) }
+                if paths != files { files = paths }
+            case .failure(let error):
+                announce("Couldn’t list the project: \(error.localizedDescription)", icon: "exclamationmark.triangle")
             }
         }
     }
 
+    func refreshProject(reloadingCleanTabs: Bool = true) {
+        guard let root else { requestCompile(); return }
+        listingID = UUID() // Supersede the initial directory walk.
+        let token = sessionID
+        let candidates = reloadingCleanTabs ? documents.filter { !$0.isDirty && $0.snapshot != nil && saveTasks[$0.id] == nil } : []
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                let paths = Result { try ProjectStore.listFiles(in: root) }
+                let snapshots = candidates.compactMap { document -> (OpenDocument, FileSnapshot)? in
+                    guard let snapshot = try? ProjectStore.read(document.path, in: root) else { return nil }
+                    return (document, snapshot)
+                }
+                return (paths, snapshots)
+            }.value
+            guard token == sessionID, self.root == root else { return }
+            if case let .success(paths) = result.0 { files = paths }
+            for (before, refreshed) in result.1 {
+                guard let index = documents.firstIndex(where: { $0.id == before.id && $0.path == before.path }),
+                      saveTasks[before.id] == nil, documents[index].generation == before.generation,
+                      !documents[index].isDirty, documents[index].snapshot == before.snapshot else { continue }
+                edit(refreshed.text, in: before.id)
+                documents[index].snapshot = refreshed
+            }
+            window?.isDocumentEdited = hasUnsavedChanges
+            if reloadingCleanTabs {
+                recompileWorkspace()
+            } else {
+                updateSearch()
+            }
+            if case let .failure(error) = result.0 { showError(error, title: "Couldn’t refresh the project") }
+        }
+        // A slow or failed file listing must not prevent compilation after saving.
+        if !reloadingCleanTabs { recompileWorkspace() }
+    }
+
+    func recompileWorkspace() {
+        updateSearch()
+        invalidateCompile(schedule: false)
+        requestCompile()
+    }
+
     func applySettings(_ new: StudioSettings, from old: StudioSettings) {
+        if new.autoSaveEnabled != old.autoSaveEnabled || new.autoSaveIntervalMinutes != old.autoSaveIntervalMinutes {
+            restartAutoSaveTimer()
+        }
         if new.allowPackageDownloads != old.allowPackageDownloads {
             invalidateCompile(schedule: false)
             requestCompile()
@@ -455,15 +730,26 @@ final class WorkspaceModel: ObservableObject {
     private func invalidateCompile(schedule: Bool) {
         deferredCompile?.cancel()
         queuedAutomaticCompile = false
+        cancelEditorFollow()
+        preview.cancelSourcePicking()
         preview.cancelReveal()
         let revision = compilation.invalidate()
         if !diagnostics.isEmpty { diagnostics = [] }
         if diagnosticMessage != nil { diagnosticMessage = nil }
+        // Let isolated keys through quickly. If another key arrives while
+        // waiting or compiling, coalesce the burst rather than feeding PDFKit
+        // intermediate versions. Expensive documents get more breathing room.
+        let delay: Duration
+        switch typesetStatus {
+        case .scheduled, .compiling: delay = .milliseconds(48)
+        case .success(let ms) where ms > 80: delay = .milliseconds(64)
+        default: delay = .milliseconds(12)
+        }
         let status: TypesetStatus = entry == nil ? .idle : schedule ? .scheduled : .outdated
         if typesetStatus != status { typesetStatus = status }
         if schedule {
             deferredCompile = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(72))
+                try? await Task.sleep(for: delay)
                 guard !Task.isCancelled, let self, revision == compilation.revision,
                       preferences.settings.liveTypesetting else { return }
                 queueCompile(automatic: true)
@@ -478,10 +764,13 @@ final class WorkspaceModel: ObservableObject {
         let request = CompileRequest(root: root?.path, entry: entry.relativePath,
             overlays: Dictionary(documents.map { ($0.path.relativePath, $0.text) }, uniquingKeysWith: { first, _ in first }),
             allowNetwork: preferences.settings.allowPackageDownloads)
-        Task { [weak self, compiler] in
-            let result: Result<CompileResult, Error>
-            do { result = .success(try await compiler.compile(request, ticket: ticket.id)) }
-            catch { result = .failure(error) }
+        // Submit before the first AppKit layout blocks this actor. Only the
+        // immutable request leaves the actor; acceptance remains ticket-gated.
+        let work = Task.detached(priority: .userInitiated) { [compiler] in
+            try await compiler.compile(request, ticket: ticket.id)
+        }
+        Task { [weak self] in
+            let result = await work.result
             guard let self else { return }
             if compilation.finish(ticket) { accept(result, at: ticket.revision) }
             startRequestedCompile()
@@ -491,10 +780,11 @@ final class WorkspaceModel: ObservableObject {
     private func accept(_ result: Result<CompileResult, Error>, at revision: UInt64) {
         switch result {
         case let .success(output):
-            diagnostics = output.diagnostics
+            if diagnostics != output.diagnostics { diagnostics = output.diagnostics }
             if let bytes = output.pdf {
                 pdf = PDFSnapshot(id: output.ticket, revision: revision, data: bytes, pageCount: output.pageCount)
                 typesetStatus = .success(output.elapsedMs)
+                resolveEditorFollow()
             } else {
                 typesetStatus = .failed
                 if diagnostics.isEmpty { diagnosticMessage = "No PDF was produced." }
@@ -508,16 +798,83 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    func setPreviewFollowing(_ enabled: Bool) {
+        guard followsEditorInPreview != enabled else { return }
+        followsEditorInPreview = enabled
+        if enabled { queueEditorFollow() }
+        else { cancelEditorFollow() }
+    }
+
+    private var canFollowEditor: Bool { followsEditorInPreview && layout == .split && !presentsWelcome }
+
+    private func cancelEditorFollow() {
+        pendingFollowInteraction = nil
+        followRequest = nil
+        preview.cancelFollow()
+    }
+
+    private func queueEditorFollow() {
+        cancelEditorFollow()
+        guard canFollowEditor else { return }
+        pendingFollowInteraction = preview.interactionRevision
+        resolveEditorFollow()
+    }
+
+    private func resolveEditorFollow() {
+        guard canFollowEditor, let interaction = pendingFollowInteraction, interaction == preview.interactionRevision else {
+            cancelEditorFollow()
+            return
+        }
+        guard isPreviewCurrent, let pdf, let id = activeDocumentID else { return }
+        pendingFollowInteraction = nil
+        followRequest = FollowRequest(ticket: pdf.id, documentID: id, position: selection, interaction: interaction)
+        startEditorFollow()
+    }
+
+    private func startEditorFollow() {
+        guard editorFollow == nil, followRequest != nil else { return }
+        // Coalesce caret changes. Keep at most one lookup on the same native
+        // queue as typesetting, including when a lookup has been superseded.
+        editorFollow = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(30))
+            guard let self else { return }
+            defer { editorFollow = nil; startEditorFollow() }
+            guard let request = followRequest, canFollowEditor, isPreviewCurrent, pdf?.id == request.ticket,
+                  preview.interactionRevision == request.interaction,
+                  let document = activeDocument, document.id == request.documentID else {
+                followRequest = nil
+                return
+            }
+            // Finding the preceding nonblank line can scan the whole buffer.
+            // Keep that scan off the main actor and drop superseded lookups.
+            let anchor = await Task.detached(priority: .userInitiated) { [text = document.text] in
+                SourceCoordinates.previewAnchor(line: request.position.line, column: request.position.column, in: text)
+            }.value
+            guard followRequest == request, preview.interactionRevision == request.interaction else { return }
+            let target = try? await compiler.reveal(path: document.path.relativePath, line: anchor.line,
+                                                    column: anchor.column, for: request.ticket)
+            guard followRequest == request else { return }
+            followRequest = nil
+            guard canFollowEditor, activeDocumentID == request.documentID, selection == request.position, isPreviewCurrent,
+                  pdf?.id == request.ticket, preview.interactionRevision == request.interaction, let target else { return }
+            preview.requestReveal(target, for: request.ticket, followsEditor: true)
+        }
+    }
+
     func synchronizeToPreview() {
         guard let document = activeDocument, let pdf, isPreviewCurrent else {
             announce("Typeset the current source before syncing", icon: "scope")
             return
         }
+        cancelEditorFollow()
         let request = selection
         let token = UUID()
         syncID = token
-        let column = SourceCoordinates.utf8Column(fromScalar: request.column, line: request.line, in: document.text)
         Task {
+            let column = await Task.detached(priority: .userInitiated) { [text = document.text] in
+                SourceCoordinates.utf8Column(fromScalar: request.column, line: request.line, in: text)
+            }.value
+            guard syncID == token, activeDocumentID == document.id, self.pdf?.id == pdf.id, isPreviewCurrent else { return }
             let target = try? await compiler.reveal(path: document.path.relativePath, line: request.line, column: column, for: pdf.id)
             guard syncID == token, activeDocumentID == document.id, selection == request,
                   self.pdf?.id == pdf.id, isPreviewCurrent, !presentsWelcome else { return }
@@ -527,20 +884,41 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    func toggleSourcePicking() {
+        if preview.isPickingSource {
+            preview.cancelSourcePicking()
+        } else if canPickSource {
+            cancelEditorFollow()
+            preview.cancelReveal()
+            syncID = UUID()
+            preview.beginSourcePicking()
+        }
+    }
+
     func synchronizeToSource(_ target: PreviewLocation, displayedTicket: UUID) {
-        guard let pdf, pdf.id == displayedTicket, isPreviewCurrent else { return }
+        guard canPickSource, pdf?.id == displayedTicket else {
+            announce("Typeset the current source before syncing", icon: "scope")
+            return
+        }
+        preview.cancelSourcePicking()
+        preview.userNavigated()
+        cancelEditorFollow()
+        preview.cancelReveal()
         let token = UUID()
         let active = activeDocumentID
         syncID = token
+        let stillCurrent = { [weak self] in
+            guard let self else { return false }
+            return syncID == token && activeDocumentID == active && canPickSource && pdf?.id == displayedTicket
+        }
         Task {
-            let position = try? await compiler.source(at: target, for: pdf.id)
-            guard syncID == token, activeDocumentID == active, preview.displayedTicket == displayedTicket,
-                  self.pdf?.id == pdf.id, isPreviewCurrent, !presentsWelcome else { return }
+            let position = try? await compiler.source(at: target, for: displayedTicket)
+            guard stillCurrent() else { return }
             guard let position, let path = try? ProjectPath(position.path) else {
                 announce("No project source at this point", icon: "scope")
                 return
             }
-            navigate(to: path, enginePosition: (position.line, position.column))
+            navigate(to: path, enginePosition: (position.line, position.column), while: stillCurrent)
         }
     }
 
@@ -579,9 +957,9 @@ final class WorkspaceModel: ObservableObject {
     private func updateSearch() {
         searchTask?.cancel()
         guard !searchQuery.isEmpty, hasDocuments else {
-            searchGroups = []
-            searchTruncated = false
-            searching = false
+            if !searchGroups.isEmpty { searchGroups = [] }
+            if searchTruncated { searchTruncated = false }
+            if searching { searching = false }
             return
         }
         searching = true
@@ -637,8 +1015,8 @@ final class WorkspaceModel: ObservableObject {
                 (TypstText.outline(in: text), text.split(whereSeparator: \.isWhitespace).count)
             }.value
             guard !Task.isCancelled, let self, activeDocumentID == document.id else { return }
-            outline = result.0
-            wordCount = result.1
+            if outline != result.0 { outline = result.0 }
+            if wordCount != result.1 { wordCount = result.1 }
         }
     }
 
@@ -657,7 +1035,6 @@ final class WorkspaceModel: ObservableObject {
 private struct LoadedProject: Sendable {
     let project: TypstProject
     let snapshot: FileSnapshot
-    let files: [ProjectPath]
     let originalURL: URL
     let openedDirectory: Bool
 
@@ -666,9 +1043,6 @@ private struct LoadedProject: Sendable {
         openedDirectory = selection.isDirectory == true && selection.isSymbolicLink != true
         project = try ProjectStore.open(url)
         snapshot = try ProjectStore.read(project.entry, in: project.root)
-        var paths = try ProjectStore.listFiles(in: project.root)
-        if !paths.contains(project.entry) { paths.insert(project.entry, at: 0) }
-        files = paths
         originalURL = url
     }
 }

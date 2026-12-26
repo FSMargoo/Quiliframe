@@ -34,4 +34,11 @@ build_icon() {
   /usr/bin/iconutil -c icns "$iconset" -o "$destination"
 }
 
+build_notices() {
+  local metadata="$1" destination="$2"
+  TMPDIR="$ROOT/engine/.tmp" cargo metadata --manifest-path "$CARGO_MANIFEST" --format-version 1 --locked \
+    --offline --filter-platform aarch64-apple-darwin > "$metadata"
+  python3 "$ROOT/packaging/notices.py" "$metadata" "$ROOT/packaging/font-licenses" "$destination"
+}
+
 ENGINE="$CARGO_TARGET_DIR/release/libquillframe_typst.dylib"

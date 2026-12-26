@@ -62,6 +62,7 @@ final class EditorCompletions {
         invocation = nil
         candidates.removeAll()
         selection = 0
+        if !panel.isHidden { surface?.input.reposition() }
         panel.isHidden = true
         panel.present([], selection: 0, visibleRows: 0)
     }
@@ -127,6 +128,7 @@ final class EditorCompletions {
         panel.frame = NSRect(x: x, y: y, width: width, height: height)
         panel.present(candidates, selection: selection, visibleRows: rows)
         panel.isHidden = false
+        surface.input.reposition()
     }
 
     private var canPresent: Bool {

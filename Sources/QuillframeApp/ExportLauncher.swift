@@ -3,13 +3,13 @@ import SwiftUI
 
 @MainActor
 struct ExportLauncher: View {
-    @ObservedObject var model: WorkspaceModel
+    let model: WorkspaceModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var presentation = ExportPresentation()
 
     var body: some View {
         StudioIconButton(symbol: "square.and.arrow.up", title: "Export files",
-                         selected: presentation.isShown, size: 31, glyphSize: 17) {
+                         selected: presentation.isShown, size: 30, glyphSize: 15, opticalOffset: -1.5) {
             presentation.toggle(model: model, reduceMotion: reduceMotion)
         }
         .background(ExportAnchor(presentation: presentation))
@@ -78,7 +78,7 @@ private struct ExportAnchor: NSViewRepresentable {
 }
 
 private struct ExportMenu: View {
-    @ObservedObject var model: WorkspaceModel
+    let model: WorkspaceModel
     let reduceMotion: Bool
     let select: (ExportCommand) -> Void
     @StudioState private var appeared = false

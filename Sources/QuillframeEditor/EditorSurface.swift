@@ -9,8 +9,11 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     private let storage = NSTextStorage()
     private let gutter = LineNumberGutter()
     lazy var completions = EditorCompletions(surface: self)
+    private let keyboard: KeyboardSources
+    lazy var input = EditorInput(surface: self, keyboard: keyboard)
     private(set) var editRevision: UInt64 = 0
     private var syntax = IncrementalSyntax()
+    private var cachedSite: (caret: Int, value: TypstLexer.InputSite)?
     private var sessions: [UUID: Session] = [:]
     private var activeID: UUID?
     private var updatingSource = false
@@ -19,6 +22,7 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     private var multiplePendingEdits = false
     private var scheduledChange = false
     private var scheduledSelection = false
+    private var selectionStamp: SelectionStamp?
     private var lastReportedSelection: EditorPosition?
     private var consumedJumpID: UUID?
     private var lastFocusRequest: UUID?
@@ -33,7 +37,15 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     private(set) var gutterSeverities: [Int: EditorDiagnostic.Severity] = [:]
 
     var onEdit: ((String) -> Void)?
-    var onSelection: ((EditorPosition) -> Void)?
+    var selectionContext: (() -> UInt64)?
+    var onSelection: ((EditorPosition, UInt64?) -> Void)?
+
+    private struct SelectionStamp {
+        let documentID: UUID
+        let location: Int
+        let editRevision: UInt64
+        let context: UInt64?
+    }
 
     private struct FocusRequest {
         let id: UUID
@@ -56,16 +68,24 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     override var isFlipped: Bool { true }
     var codeFont: NSFont { textView.font ?? NSFont.monospacedSystemFont(ofSize: 10, weight: .regular) }
 
-    init() {
+    init(keyboard: KeyboardSources? = nil) {
+        self.keyboard = keyboard ?? SystemKeyboardSources()
         textContainer.lineFragmentPadding = 0
         textContainer.widthTracksTextView = true
-        layoutManager.allowsNonContiguousLayout = true
+        // On macOS 26, filling noncontiguous TextKit 1 layout holes can loop
+        // when NSTextView becomes first responder and computes its caret rect.
+        // Keep AppKit's contiguous default there; syntax updates remain local.
+        if #unavailable(macOS 26) { layoutManager.allowsNonContiguousLayout = true }
         storage.addLayoutManager(layoutManager)
         layoutManager.addTextContainer(textContainer)
-        textView = SourceTextView(frame: .zero, textContainer: textContainer)
+        // SwiftUI may supply the document before the first frame. A zero
+        // text view minus the inset gives TextKit a negative wrapping width.
+        let initialSize = NSSize(width: textContainer.size.width + 8, height: 1)
+        textView = SourceTextView(frame: NSRect(origin: .zero, size: initialSize), textContainer: textContainer)
         super.init(frame: .zero)
 
         appearance = NSAppearance(named: .darkAqua)
+        (self.keyboard as? SystemKeyboardSources)?.editor = textView
         textView.surface = self
         textView.delegate = self
         storage.delegate = self
@@ -112,6 +132,7 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
         gutter.setAccessibilityElement(false)
         addSubview(scrollView)
         addSubview(gutter)
+        addSubview(input.indicator)
         addSubview(completions.panel)
         configure(fontSize: 10, wrapsLines: true, fontName: nil)
     }
@@ -129,6 +150,7 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
                 textView.unmarkText()
                 updatingSource = false
             }
+            input.endSession()
             didChangeSource(publishDeferred: true)
             textView.breakUndoCoalescing()
             old.selection = textView.selectedRanges
@@ -157,6 +179,7 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
             layoutManager.match = nil
             storage.setAttributedString(NSAttributedString(string: source, attributes: sourceAttributes))
             textView.typingAttributes = sourceAttributes
+            cachedSite = nil
             apply(syntax.reset(in: storage.string as NSString))
             restore(selection: selection, scroll: scroll)
             updatingSource = false
@@ -183,6 +206,7 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
         }
         scheduleFocus()
         if configurationChanged || replacing { gutter.needsDisplay = true }
+        if replacing { input.refresh() }
         refreshSelection(forceDisplay: replacing)
     }
 
@@ -241,11 +265,13 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
                                          height: max(viewport.height, textView.frame.height)))
         }
         completions.reposition()
+        input.reposition()
         scheduleFocus()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        input.endSession(restore: false)
         completions.dismiss()
         let notifications = NotificationCenter.default
         if let focusWindow {
@@ -264,18 +290,26 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
 
     override func viewDidHide() {
         super.viewDidHide()
+        input.endSession()
         completions.dismiss()
     }
 
     override func viewDidUnhide() {
         super.viewDidUnhide()
+        input.refresh(announce: true)
         scheduleFocus()
     }
 
     func cancelPendingFocus() { pendingFocus = nil }
 
-    @objc private func windowDidBecomeKey(_ notification: Notification) { scheduleFocus() }
-    @objc private func windowDidResignKey(_ notification: Notification) { completions.dismiss() }
+    @objc private func windowDidBecomeKey(_ notification: Notification) {
+        scheduleFocus()
+        input.refresh(announce: true)
+    }
+    @objc private func windowDidResignKey(_ notification: Notification) {
+        completions.dismiss()
+        input.endSession(restore: false)
+    }
 
     private func scheduleFocus() {
         guard pendingFocus != nil, !scheduledFocus else { return }
@@ -294,6 +328,7 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     @objc private func scrolled(_ notification: Notification) {
         gutter.needsDisplay = true
         completions.reposition()
+        input.reposition()
     }
 
     func undoManager(for view: NSTextView) -> UndoManager? {
@@ -310,6 +345,7 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     private func recordEdit(_ edit: SourceLineMap.Edit) {
         guard !updatingSource else { return }
         editRevision &+= 1
+        cachedSite = nil
         if pendingEdit == nil {
             pendingEdit = edit
         } else {
@@ -334,6 +370,7 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !updatingSource, !settingSelection else { return }
         completions.selectionDidChange()
+        input.refresh()
         if let match = layoutManager.match, match != textView.selectedRange() {
             layoutManager.match = nil
             textView.setNeedsDisplay(textView.visibleRect)
@@ -346,12 +383,15 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
         completions.dismiss()
         let source = textView.string
         let oldDigits = String(syntax.map.lines.count).count
+        let clearedDecorations = layoutManager.match != nil || !layoutManager.diagnostics.isEmpty
         layoutManager.match = nil
         apply(syntax.update(multiplePendingEdits ? nil : edit, in: source as NSString))
         pendingEdit = nil
         multiplePendingEdits = false
         if oldDigits != String(syntax.map.lines.count).count { needsLayout = true }
-        refreshSelection(forceDisplay: true)
+        // TextKit and the syntax pass already invalidate the edited range.
+        // Only a moved current line or old decorations need a wider repaint.
+        refreshSelection(forceDisplay: clearedDecorations)
         // Compiler diagnostics describe the previous revision. A new diagnostic input will install them.
         layoutManager.diagnostics = []
         gutterSeverities = [:]
@@ -425,29 +465,43 @@ final class EditorSurface: NSView, NSTextViewDelegate, NSTextStorageDelegate {
     }
 
     private func refreshSelection(forceDisplay: Bool = false) {
-        let line = syntax.map.lineIndex(at: textView.selectedRange().location)
+        let location = textView.selectedRange().location
+        let line = syntax.map.lineIndex(at: location)
         if line != activeLine || forceDisplay {
             activeLine = line
             gutter.needsDisplay = true
             textView.setNeedsDisplay(textView.visibleRect)
+        }
+        guard let activeID else { return }
+        // Capture the caller's context at the native change, not when the
+        // coalesced callback is delivered. An unrelated view refresh must not
+        // turn an older selection into a newer user action.
+        if selectionStamp?.documentID != activeID || selectionStamp?.location != location || selectionStamp?.editRevision != editRevision {
+            input.refresh()
+            selectionStamp = SelectionStamp(documentID: activeID, location: location, editRevision: editRevision,
+                                            context: selectionContext?())
         }
         guard !scheduledSelection else { return }
         scheduledSelection = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.scheduledSelection = false
-            guard self.activeID != nil, self.syntax.map.length == self.storage.length, let callback = self.onSelection else { return }
-            let position = self.syntax.map.position(at: self.textView.selectedRange().location, in: self.storage.string as NSString)
+            guard let stamp = self.selectionStamp, stamp.documentID == self.activeID,
+                  self.syntax.map.length == self.storage.length, let callback = self.onSelection else { return }
+            let position = self.syntax.map.position(at: stamp.location, in: self.storage.string as NSString)
             if self.lastReportedSelection != position {
                 self.lastReportedSelection = position
-                callback(position)
+                callback(position, stamp.context)
             }
         }
     }
 
-    func pairingSite(in source: NSString, at caret: Int) -> TypstLexer.PairingSite? {
+    func inputSite(at caret: Int) -> TypstLexer.InputSite? {
         guard activeID != nil, !updatingSource, pendingEdit == nil else { return nil }
-        return syntax.pairingSite(in: source, at: caret)
+        if let cachedSite, cachedSite.caret == caret { return cachedSite.value }
+        guard let site = syntax.inputSite(in: storage.mutableString, at: caret) else { return nil }
+        cachedSite = (caret, site)
+        return site
     }
 
     func completionSnapshot(explicit: Bool) -> (documentID: UUID, caret: Int, source: String,

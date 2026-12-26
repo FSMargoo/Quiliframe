@@ -43,14 +43,25 @@ public struct TypstProject: Equatable, Sendable {
     /// Pass this canonical directory to the other `ProjectStore` operations.
     public let root: URL
     public let entry: ProjectPath
+
+    /// Use with the canonical root and path of a just-created or saved source.
+    public init(root: URL, entry: ProjectPath) {
+        self.root = root
+        self.entry = entry
+    }
 }
 
 /// The text and on-disk revision from a read, creation, or successful save.
-public struct FileSnapshot: Sendable {
+public struct FileSnapshot: Equatable, Sendable {
     public let path: ProjectPath
     public let text: String
     fileprivate let rootIdentity: FileIdentity
     fileprivate let version: FileVersion
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.path == rhs.path && lhs.rootIdentity == rhs.rootIdentity && lhs.version == rhs.version &&
+            lhs.text.utf8.elementsEqual(rhs.text.utf8)
+    }
 }
 
 public struct ProjectSource: Equatable, Sendable {
@@ -188,17 +199,21 @@ public enum ProjectStore {
             }
         }
         let original = try file.stat(label: path.relativePath)
-        guard FileVersion(original) == expected.version else { throw ProjectStoreError.conflict(path) }
+        let originalVersion = FileVersion(original)
+        // Metadata can change without an edit. Require the same file and exact baseline bytes,
+        // while still checking that the full revision stays stable throughout this save.
+        guard originalVersion.identity == expected.version.identity,
+              originalVersion.size == expected.version.size else { throw ProjectStoreError.conflict(path) }
         let noChange = text.utf8.elementsEqual(expected.text.utf8)
         let staged = noChange ? nil : try TemporaryFile(parent: parent, path: path, text: text, original: (file, original))
         let (bytes, version) = try readBytes(file, at: path, in: parent, maxBytes: maxTextBytes)
-        guard version == expected.version, expected.text.utf8.elementsEqual(bytes) else {
+        guard version == originalVersion, expected.text.utf8.elementsEqual(bytes) else {
             throw ProjectStoreError.conflict(path)
         }
         try verifyParent(parent, directory: directory, root: root, path: path)
         if let staged { return try publish(staged, as: path, text: text, root: directory, replacing: version) }
         guard try currentVersion(at: path, in: parent) == version else { throw ProjectStoreError.conflict(path) }
-        return expected
+        return FileSnapshot(path: path, text: text, rootIdentity: directory.identity, version: version)
     }
 
     /// Creates a file within an existing project folder, without ever replacing an existing name.

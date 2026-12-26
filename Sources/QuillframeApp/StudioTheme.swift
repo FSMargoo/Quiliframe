@@ -14,6 +14,8 @@ enum StudioMetrics {
 
 enum StudioColor {
     static let frame = color(0x25272a)
+    static let titlebar = color(0x1f2129).opacity(0.66)
+    static let panelBar = color(0x232323)
     static let top = color(0x1c1e23)
     static let panel = color(0x242427)
     static let editor = color(0x2b2b2b)
@@ -65,6 +67,18 @@ struct StudioDivider: View {
     }
 }
 
+struct StudioToolbarGroup<Content: View>: View {
+    var spacing: CGFloat = 1
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        HStack(spacing: spacing, content: content)
+            .padding(.horizontal, 3).frame(height: 34)
+            .background(.black.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+            .studioOutline(9, color: Color.white.opacity(0.10))
+    }
+}
+
 struct StudioButtonStyle: ButtonStyle {
     enum Kind { case subtle, surface, primary, selected }
     var kind: Kind = .subtle
@@ -86,15 +100,18 @@ struct StudioButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .background(background, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-                .background(restingFill, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-                .studioOutline(radius, color: kind == .surface ? StudioColor.line : .clear)
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    if restingFill != .clear { shape.fill(restingFill) }
+                    shape.fill(background)
+                    if kind == .surface { shape.strokeBorder(StudioColor.line, lineWidth: 0.5) }
+                }
                 .contentShape(Rectangle())
                 .opacity(enabled ? 1 : 0.40)
                 .onHover { hovered = $0 }
                 .animation(StudioMotion.selection(reduced: reduceMotion), value: hovered)
                 .animation(StudioMotion.selection(reduced: reduceMotion), value: kind)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: configuration.isPressed)
+                .animation(reduceMotion || configuration.isPressed ? nil : .easeOut(duration: 0.075), value: configuration.isPressed)
         }
 
         private var background: Color {
@@ -116,6 +133,8 @@ struct StudioIconButton: View {
     var size: CGFloat = 16
     var glyphSize: CGFloat? = nil
     var tint: Color? = nil
+    // Adjust asymmetric symbols without moving their highlight or hit target.
+    var opticalOffset: CGFloat = 0
     let action: () -> Void
 
     var body: some View {
@@ -123,6 +142,7 @@ struct StudioIconButton: View {
             Image(systemName: symbol)
                 .font(.system(size: glyphSize ?? (size > 19 ? 12 : 9.5), weight: .medium))
                 .foregroundStyle(tint ?? (selected ? Color.white : StudioColor.secondary))
+                .offset(y: opticalOffset)
                 .frame(width: size, height: size)
         }
         .buttonStyle(StudioButtonStyle(kind: selected ? .selected : .subtle))

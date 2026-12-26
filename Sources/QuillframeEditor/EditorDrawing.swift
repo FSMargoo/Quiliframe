@@ -57,11 +57,24 @@ final class SourceTextView: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         if surface?.completions.consume(event) == true { return }
+        surface?.input.beganTyping()
+        if (event.characters == "*" || event.characters == "＊"),
+           event.modifierFlags.intersection([.command, .control, .option, .function]).isEmpty,
+           wrapStrongSelection() { return }
         let before = surface?.editRevision
         processingTyping = !hasMarkedText() && event.modifierFlags.intersection([.command, .control]).isEmpty
         keyCharacters = processingTyping ? event.characters : nil
         typedText = nil
-        super.keyDown(with: event)
+        if processingTyping, isEditable, selectedRanges.count == 1, let surface, surface.input.enabled,
+           let key = surface.input.settings.replacement(for: event, at: surface.inputSite(at: selectedRange().location)?.pairing) {
+            let currentSelection = NSRange(location: NSNotFound, length: 0)
+            if !handleTypingShortcut(key, replacementRange: currentSelection) {
+                super.insertText(key, replacementRange: currentSelection)
+            }
+            typedText = key
+        } else {
+            super.keyDown(with: event)
+        }
         processingTyping = false
         keyCharacters = nil
         let typed = typedText
@@ -81,6 +94,26 @@ final class SourceTextView: NSTextView {
             super.insertText(string, replacementRange: replacementRange)
         }
         if processingTyping { typedText = text }
+    }
+
+    // Strong markup is a selection command, not an auto-pair: a lone * is also
+    // used for multiplication. Leave indentation and a selected line ending outside.
+    private func wrapStrongSelection() -> Bool {
+        let selection = selectedRange()
+        guard selection.length > 0, isEditable, !hasMarkedText(), selectedRanges.count == 1,
+              let surface, surface.input.enabled, let source = textStorage?.mutableString,
+              selection.location <= source.length, selection.length <= source.length - selection.location else { return false }
+        let content = CharacterSet.whitespacesAndNewlines.inverted
+        let first = source.rangeOfCharacter(from: content, range: selection)
+        guard first.location != NSNotFound, let site = surface.inputSite(at: first.location),
+              site.scope == .prose, site.pairing == .markupOrCode else { return false }
+        let last = source.rangeOfCharacter(from: content, options: .backwards, range: selection)
+        let body = NSRange(location: first.location, length: NSMaxRange(last) - first.location)
+        let replacement = source.substring(with: selection) as NSString
+        let relative = NSRange(location: body.location - selection.location, length: body.length)
+        let wrapped = replacement.replacingCharacters(in: relative, with: "*" + source.substring(with: body) + "*")
+        replaceForTyping(wrapped, in: selection, selecting: NSRange(location: body.location + 1, length: body.length))
+        return true
     }
 
     private enum Delimiter: UInt16 {
@@ -117,12 +150,12 @@ final class SourceTextView: NSTextView {
             guard selection.length == 0, caret > 0, caret < source.length,
                   source.character(at: caret - 1) == Delimiter.math.rawValue,
                   source.character(at: caret) == Delimiter.math.closer,
-                  let site = surface.pairingSite(in: source, at: caret - 1), Delimiter.math.canOpen(at: site) else { return false }
+                  let site = surface.inputSite(at: caret - 1)?.pairing, Delimiter.math.canOpen(at: site) else { return false }
             replaceForTyping("  ", in: replacementRange, selecting: NSRange(location: caret + 1, length: 0))
             return true
         }
 
-        guard let site = surface.pairingSite(in: source, at: caret),
+        guard let site = surface.inputSite(at: caret)?.pairing,
               site != .literal, site != .string || delimiter == .quote else { return false }
         let closesMath = delimiter == .math && site == .math
         if selection.length == 0, caret < source.length, key == 41 || key == 93 || closesMath || delimiter == .quote {
@@ -174,14 +207,14 @@ final class SourceTextView: NSTextView {
             let opening = source.character(at: caret - 1)
             let closing = source.character(at: caret)
             if let delimiter = Delimiter(rawValue: opening), closing == delimiter.closer,
-               let site = surface.pairingSite(in: source, at: caret - 1), delimiter.canOpen(at: site) {
+               let site = surface.inputSite(at: caret - 1)?.pairing, delimiter.canOpen(at: site) {
                 replaceForTyping("", in: NSRange(location: caret - 1, length: 2))
                 return
             }
             if opening == 32, closing == 32, caret >= 2, caret + 1 < source.length,
                source.character(at: caret - 2) == Delimiter.math.rawValue,
                source.character(at: caret + 1) == Delimiter.math.closer,
-               let site = surface.pairingSite(in: source, at: caret - 2), Delimiter.math.canOpen(at: site) {
+               let site = surface.inputSite(at: caret - 2)?.pairing, Delimiter.math.canOpen(at: site) {
                 replaceForTyping("", in: NSRange(location: caret - 1, length: 2))
                 return
             }
@@ -192,12 +225,25 @@ final class SourceTextView: NSTextView {
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         surface?.completions.dismiss()
         processingTyping = false
+        surface?.input.indicator.hide()
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
     }
 
+    override func unmarkText() {
+        super.unmarkText()
+        surface?.input.refresh()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let result = super.becomeFirstResponder()
+        if result { surface?.input.refresh(announce: true) }
+        return result
+    }
+
     override func resignFirstResponder() -> Bool {
+        surface?.input.endSession()
         let result = super.resignFirstResponder()
-        if result { surface?.completions.dismiss() }
+        if result { surface?.completions.dismiss() } else { surface?.input.refresh() }
         return result
     }
 

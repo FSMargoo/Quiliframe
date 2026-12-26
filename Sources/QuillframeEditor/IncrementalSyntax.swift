@@ -25,12 +25,15 @@ struct IncrementalSyntax {
                                      incoming: lineIndex == 0 ? .init() : states[lineIndex - 1], explicit: explicit)
     }
 
-    func pairingSite(in source: NSString, at caret: Int) -> TypstLexer.PairingSite? {
+    func inputSite(in source: NSString, at caret: Int) -> TypstLexer.InputSite? {
         let lineIndex = map.lineIndex(at: caret)
         let line = map.lines[lineIndex]
         guard map.length == source.length, caret >= line.start, caret <= line.end else { return nil }
-        let units = source.utf16Units(in: NSRange(location: line.start, length: caret - line.start))
-        return TypstLexer.pairingSite(in: units[...], startingIn: lineIndex == 0 ? .init() : states[lineIndex - 1])
+        var units = source.utf16Units(in: NSRange(location: line.start, length: caret - line.start))
+        // As with completion, recognize a newly started directive before its first letter.
+        // An escaped #, a URL fragment or a # followed by whitespace isn't a directive.
+        if units.last == 35, caret == line.end { units.append(97) }
+        return TypstLexer.inputSite(in: units[...], startingIn: lineIndex == 0 ? .init() : states[lineIndex - 1])
     }
 
     mutating func bindingNames() -> [String] {
